@@ -1,15 +1,17 @@
 # Create "Agent Audit Ledger" shortcuts on the Desktop and in the Start menu.
-# They start app_gui.py with the venv's pythonw.exe, so no console window opens.
+# They start app_web.py with the venv's pythonw.exe, so no console window opens.
+# app_web.py falls back to the classic app (app_gui.py) if pywebview isn't installed.
+# Add -Classic to point the shortcuts at the classic app instead.
 #
 #   pwsh -File scripts\install_shortcuts.ps1            # create or update both
 #   pwsh -File scripts\install_shortcuts.ps1 -Remove    # delete both
 
-param([switch]$Remove)
+param([switch]$Remove, [switch]$Classic)
 $ErrorActionPreference = 'Stop'
 
 $root    = Split-Path -Parent $PSScriptRoot
 $pythonw = Join-Path $root '.venv\Scripts\pythonw.exe'
-$app     = Join-Path $root 'app_gui.py'
+$app     = Join-Path $root ($(if ($Classic) { 'app_gui.py' } else { 'app_web.py' }))
 $icon    = Join-Path $root 'assets\agent-audit-ledger.ico'
 $name    = 'Agent Audit Ledger.lnk'
 $targets = @(

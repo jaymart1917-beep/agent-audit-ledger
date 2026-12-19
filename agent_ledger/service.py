@@ -240,3 +240,83 @@ def sign_off(session: str, reviewer: str, conclusion: str, notes: str = "",
                                                  path, force=force)
     return SignoffResult(entry.seq, entry.entry_hash, payload["conclusion_label"], payload["reviewer"],
                          path, payload["report_sha256"], warning)
+
+
+# --- used by the desktop app ---------------------------------------------------------
+
+def audit_all(db: Path | str | None = None, cfg: Config | None = None, controls_path: Path | None = None):
+    """(chain result, [SessionAudit]) for every session, oldest first."""
+    from .audit import audit_sessions
+    from .controls import load_controls
+    controls = load_controls(controls_path)
+    with _open(db, cfg) as led:
+        ids = [r[0] for r in led.sessions()]
+        chain, audits = audit_sessions(led, ids, controls)
+    return chain, audits, controls
+
+
+def audit_one(session: str, db: Path | str | None = None, cfg: Config | None = None,
+              controls_path: Path | None = None):
+    from .audit import audit_sessions, resolve_session
+    from .controls import load_controls
+    controls = load_controls(controls_path)
+    with _open(db, cfg) as led:
+        sid = resolve_session(led, session)
+        _chain, (audit,) = audit_sessions(led, [sid], controls)
+    return audit, controls
+
+
+def report_state(audit, out_dir: Path | None = None) -> dict:
+    """Whether the session's report exists and still covers all its activity."""
+    from .audit import read_report_marker
+    path = report_path_for(audit.session.session_id, out_dir)
+    if not path.is_file():
+        return dict(state="missing", path=str(path), name=path.name, made_at=None)
+    marker = read_report_marker(path.read_text(encoding="utf-8", errors="replace")[:2000])
+    covered = int(marker.get("covers_last_seq", "-1") or -1)
+    from datetime import datetime, timezone
+    made = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+    state = "current" if covered == audit.last_activity_seq else "stale"
+    return dict(state=state, path=str(path), name=path.name, made_at=made)
+
+
+def list_reports(out_dir: Path | None = None) -> list[dict]:
+    """Report files in reports/, newest first, with the session each one covers."""
+    from datetime import datetime, timezone
+    from .audit import read_report_marker
+    out_dir = Path(out_dir or REPORTS_DIR)
+    rows = []
+    for p in out_dir.glob("*.md") if out_dir.is_dir() else []:
+        try:
+            head = p.read_text(encoding="utf-8", errors="replace")[:2000]
+        except OSError:
+            continue
+        scope = read_report_marker(head).get("scope", "")
+        rows.append(dict(name=p.name, path=str(p), size=p.stat().st_size,
+                         session=scope.split(":", 1)[1] if scope.startswith("session:") else "",
+                         scope=scope, made_at=datetime.fromtimestamp(p.stat().st_mtime, timezone.utc).isoformat()))
+    return sorted(rows, key=lambda r: r["made_at"], reverse=True)
+
+
+def anchor_now(db: Path | str | None = None, cfg: Config | None = None, commit: bool = True) -> dict:
+    """Write the current head to the anchors file and commit it there (never pushes)."""
+    from .anchor import commit_anchor, write_anchor
+    cfg = cfg or load_config()
+    with _open(db, cfg) as led:
+        r = verify_chain(led.conn)
+        if not r.ok:
+            raise ValueError(f"the chain is broken at seq {r.first_broken_seq}, so it can't be anchored")
+        anchor, written = write_anchor(led.conn, cfg.anchors_path)
+    sha = None
+    if written and commit and cfg.anchor_git_commit:
+        sha = commit_anchor(cfg.anchors_path, anchor, forbidden_repo=ROOT)
+    return dict(seq=anchor["seq"], written=written, commit=sha)
+
+
+def restore_protection(db: Path | str | None = None, cfg: Config | None = None) -> list[str]:
+    """Recreate dropped append-only triggers. Returns the ones restored."""
+    from .store import ensure_schema, missing_triggers
+    with _open(db, cfg) as led:
+        missing = missing_triggers(led.conn)
+        ensure_schema(led.conn)
+    return missing

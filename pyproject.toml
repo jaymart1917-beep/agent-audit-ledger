@@ -13,6 +13,8 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+# The desktop app (app_web.py). Uses Windows' built-in Edge WebView2; without it the classic Tk app runs.
+app = ["pywebview>=5,<7"]
 
 [project.scripts]
 agent-ledger = "agent_ledger.__main__:main"

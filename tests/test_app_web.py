@@ -1,0 +1,118 @@
+"""The Python API behind the desktop app, called directly with no window."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from agent_ledger import service
+from agent_ledger.config import ROOT
+
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "examples"))
+import app_web  # noqa: E402
+import make_synthetic  # noqa: E402
+
+
+@pytest.fixture
+def api(tmp_path, monkeypatch):
+    """An Api on a synthetic ledger in tmp_path. Nothing opens: open_path only records."""
+    monkeypatch.setenv("AGENT_LEDGER_DB", str(tmp_path / "ledger.db"))
+    monkeypatch.setenv("AGENT_LEDGER_ERRORS", str(tmp_path / "errors.log"))
+    monkeypatch.setenv("AGENT_LEDGER_ANCHORS", str(tmp_path / "anchors" / "anchors.jsonl"))
+    monkeypatch.setenv("AGENT_LEDGER_APP_SETTINGS", str(tmp_path / "app_settings.json"))
+    monkeypatch.setattr(service, "REPORTS_DIR", tmp_path / "reports")
+    opened: list[Path] = []
+    monkeypatch.setattr(app_web, "open_path", lambda p: opened.append(Path(p)))
+    make_synthetic.build(tmp_path / "ledger.db")
+    a = app_web.Api()
+    a.opened = opened
+    return a
+
+
+def ok(result):
+    assert result["ok"], result
+    return result["data"]
+
+
+def test_boot_home_and_sessions(api):
+    boot = ok(api.boot())
+    assert boot["theme"] == "system" and boot["welcome_seen"] is False
+    home = ok(api.home())
+    assert home["state"]["level"] == "amber" and home["state"]["action"]["id"] == "anchor"   # no anchor yet
+    assert home["total"] == 3 and home["counts"] == {"review": 1, "exceptions": 2, "signed": 0}
+    names = {c["id"]: c["name"] for c in ok(api.sessions())}
+    assert names["synthetic-claimcheck-0003"] == "Claim Verifier"
+    detail = ok(api.session("synthetic-exceptions-0002"))
+    assert detail["report"]["state"] == "missing" and detail["passed"] == 1
+
+
+def test_report_and_sign_off_flow(api, tmp_path):
+    made = ok(api.make_report("synthetic-clean-0001", False))
+    assert made["name"] == "synthetic-clean-0001.md" and api.opened[-1].name == made["name"]
+    assert ok(api.session("synthetic-clean-0001"))["report"]["state"] == "current"
+    signed = ok(api.sign_off("synthetic-clean-0001", "Pat", "approved", "Looks right"))
+    assert signed["reviewer"] == "Pat" and signed["conclusion"] == "Approved"
+    assert ok(api.boot())["last_reviewer"] == "Pat"
+    assert ok(api.home())["counts"]["signed"] == 1
+    rows = ok(api.reports())
+    assert [r["title"] for r in rows] == ["Claude Code"] and rows[0]["made"].startswith("Today, ")
+    assert ok(api.open_report(made["name"])) is True
+
+
+def test_sign_off_without_report_is_friendly(api, tmp_path):
+    r = api.sign_off("synthetic-clean-0001", "Pat", "approved", "")
+    assert r["ok"] is False and "Make the report first" in r["error"]
+    assert "Traceback" not in r["error"]
+    logged = [json.loads(l) for l in (tmp_path / "errors.log").read_text(encoding="utf-8").splitlines()]
+    assert logged[-1]["source"] == "app_web" and logged[-1]["where"] == "sign_off" and logged[-1]["traceback"]
+
+
+def test_open_report_stays_in_reports_folder(api, tmp_path):
+    (tmp_path / "secret.md").write_text("x", encoding="utf-8")
+    r = api.open_report("../secret.md")
+    assert r["ok"] is False and api.opened == []
+
+
+def test_unknown_session_and_settings(api, tmp_path):
+    r = api.session("no-such-session")
+    assert r == {"ok": False, "error": "Couldn't find that session. Refresh the list and try again."}
+    assert ok(api.save_theme("dark")) == "dark"
+    bad = api.save_theme("purple")
+    assert bad["ok"] is False and "Traceback" not in bad["error"]
+    assert ok(api.welcome_done(True)) is True and ok(api.boot())["welcome_seen"] is True
+    s = ok(api.settings())
+    assert s["theme"] == "dark" and s["env_override"] is True
+    assert Path(s["anchors_repo"]) == tmp_path / "anchors"
+
+
+def test_anchor_fix_turns_home_green_or_backup_warning(api, tmp_path):
+    repo = tmp_path / "anchors"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    ok(api.anchor())
+    state = ok(api.home())["state"]
+    assert state["level"] == "amber" and state["action"]["id"] == "settings"   # anchored, but no remote
+
+
+@pytest.mark.parametrize("exc, words", [
+    (sqlite3.OperationalError("database is locked"), "another program is writing"),
+    (subprocess.TimeoutExpired("git", 90), "took too long"),
+    (ValueError("report is stale: session has new activity"), "Make the report again"),
+    (FileNotFoundError("no report for session x"), "Make the report first"),
+    (LookupError("session x"), "Couldn't find that session"),
+    (RuntimeError("fatal: not a git repository"), "isn't a git repository"),
+    (ValueError("reviewer name is required"), "Reviewer name is required."),
+    (KeyError("boom"), "details were saved to errors.log"),
+    (ValueError("line one\nline two"), "details were saved to errors.log"),
+])
+def test_friendly_error(exc, words):
+    msg = app_web.friendly_error(exc)
+    assert words in msg and "\n" not in msg and "Traceback" not in msg

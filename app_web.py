@@ -1,0 +1,268 @@
+"""Agent Audit Ledger desktop app: pywebview window with an offline HTML front end.
+
+    .venv\\Scripts\\pythonw.exe app_web.py
+
+The page in app_ui/ calls the Api class below through pywebview's JS bridge.
+pywebview runs each call on its own thread, so the window never waits on the
+ledger, git or the LLM. No web server is started and nothing is loaded from the
+internet. If pywebview or Edge WebView2 is not available, the classic Tkinter
+app (app_gui.py) opens instead.
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import traceback
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+from agent_ledger import __version__, appsettings, service  # noqa: E402
+from agent_ledger import viewmodel as vm                     # noqa: E402
+from agent_ledger.config import load_config                  # noqa: E402
+
+UI_DIR = ROOT / "app_ui"
+TITLE = "Agent Audit Ledger"
+
+
+# --- errors: friendly words for the page, the full story for errors.log ----------------
+
+def log_error(where: str, exc: BaseException) -> None:
+    try:
+        path = load_config().errors_log
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rec = {"ts": datetime.now(timezone.utc).isoformat(), "source": "app_web", "where": where,
+               "error": f"{type(exc).__name__}: {exc}",
+               "traceback": "".join(traceback.format_exception(exc))[-4000:]}
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+    except Exception:
+        pass
+
+
+def friendly_error(exc: BaseException) -> str:
+    msg = str(exc).strip()
+    low = msg.lower()
+    if isinstance(exc, sqlite3.OperationalError) and "locked" in low:
+        return "The log is busy because another program is writing to it. Try again in a moment."
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "Git took too long to answer. Check your internet connection and try again."
+    if "report is stale" in low:
+        return ("This session changed after the report was made. Make the report again, read it, "
+                "then sign off.")
+    if isinstance(exc, FileNotFoundError) and "report" in low:
+        return "There's no report for this session yet. Make the report first."
+    if type(exc) is LookupError:              # audit.find_session; KeyError/IndexError are bugs, not this
+        if "matches" in low and "sessions" in low:
+            return "That matches more than one session. Open it from the Sessions list."
+        return "Couldn't find that session. Refresh the list and try again."
+    if "not a git repository" in low or "not inside a git repository" in low:
+        return "The anchors folder isn't a git repository. Pick the right folder in Settings."
+    if isinstance(exc, (ValueError, RuntimeError)) and msg and len(msg) < 300 and "\n" not in msg:
+        return msg[0].upper() + msg[1:] + ("" if msg.endswith(".") else ".")
+    return f"Something went wrong ({type(exc).__name__}). The details were saved to errors.log."
+
+
+def exposed(fn):
+    """Wrap an API method: return {"ok": True, "data": ...} or {"ok": False, "error": ...}."""
+    @functools.wraps(fn)
+    def wrapper(self, *args):
+        try:
+            return {"ok": True, "data": fn(self, *args)}
+        except Exception as e:   # never let a traceback reach the page
+            log_error(fn.__name__, e)
+            return {"ok": False, "error": friendly_error(e)}
+    return wrapper
+
+
+def open_path(path: Path) -> None:
+    path = Path(path)
+    try:
+        os.startfile(str(path))                  # type: ignore[attr-defined]
+    except OSError:
+        if path.is_file():
+            subprocess.Popen(["notepad.exe", str(path)])
+        else:
+            raise
+
+
+def windows_prefers_dark() -> bool:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+            return winreg.QueryValueEx(k, "AppsUseLightTheme")[0] == 0
+    except OSError:
+        return False
+
+
+# --- the API the page calls -------------------------------------------------------------------
+
+class Api:
+    """Public methods are callable from JavaScript as window.pywebview.api.<name>()."""
+
+    def __init__(self):
+        self._window = None          # underscore: not exposed to the page
+
+    # startup and home
+    @exposed
+    def boot(self):
+        s = appsettings.load_app_settings()
+        return dict(version=__version__, theme=s["theme"], welcome_seen=s["welcome_seen"],
+                    last_reviewer=s["last_reviewer"])
+
+    def _cards(self):
+        _chain, audits, _ = service.audit_all()
+        return [vm.session_card(a) for a in reversed(audits)]
+
+    @exposed
+    def home(self):
+        state = vm.home_state(service.get_status())
+        cards = self._cards()
+        counts = {k: sum(1 for c in cards if c["badge"]["kind"] == k) for k in ("review", "exceptions", "signed")}
+        return dict(state=state, recent=cards[:4], counts=counts, total=len(cards))
+
+    @exposed
+    def sessions(self):
+        return self._cards()
+
+    @exposed
+    def session(self, session_id):
+        audit, controls = service.audit_one(str(session_id))
+        return vm.session_detail(audit, controls, self._report_info(audit))
+
+    def _report_info(self, audit):
+        r = service.report_state(audit)
+        r["made"] = vm.friendly_when(r["made_at"]) if r["made_at"] else ""
+        return r
+
+    # the fixes the status card offers
+    @exposed
+    def push(self):
+        r = service.push_anchors()
+        return dict(pushed=r.ok, output=r.output, status=r.status.message)
+
+    @exposed
+    def anchor(self):
+        return service.anchor_now()
+
+    @exposed
+    def protect(self):
+        return dict(restored=service.restore_protection())
+
+    # reports and sign-off
+    @exposed
+    def make_report(self, session_id, narrative=False):
+        r = service.make_session_report(str(session_id), narrative=bool(narrative))
+        open_path(r.path)
+        return dict(name=r.path.name, exceptions=r.exceptions)
+
+    @exposed
+    def open_report(self, name):
+        path = (service.REPORTS_DIR / Path(str(name)).name).resolve()   # only files in reports/
+        if path.parent != service.REPORTS_DIR.resolve() or not path.is_file():
+            raise FileNotFoundError("report not found")
+        open_path(path)
+        return True
+
+    @exposed
+    def reports(self):
+        names = {}
+        try:
+            names = {c["id"]: c["name"] for c in self._cards()}
+        except Exception:
+            pass
+        rows = service.list_reports()
+        for r in rows:
+            r["title"] = names.get(r["session"]) or ("Several sessions" if r["scope"] else "Report")
+            r["made"] = vm.friendly_when(r["made_at"])
+        return rows
+
+    @exposed
+    def open_reports_folder(self):
+        service.REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        open_path(service.REPORTS_DIR)
+        return True
+
+    @exposed
+    def sign_off(self, session_id, reviewer, conclusion, notes=""):
+        r = service.sign_off(str(session_id), str(reviewer), str(conclusion), str(notes or ""))
+        appsettings.save_app_settings({"last_reviewer": r.reviewer})
+        return dict(entry=r.seq, conclusion=r.conclusion_label, reviewer=r.reviewer, warning=r.warning or "")
+
+    # settings
+    @exposed
+    def settings(self):
+        cfg = load_config()
+        s = appsettings.load_app_settings()
+        return dict(theme=s["theme"], anchors_repo=str(cfg.anchors_path.parent), anchors_file=str(cfg.anchors_path),
+                    env_override=bool(os.environ.get("AGENT_LEDGER_ANCHORS")), ledger=str(cfg.db_path),
+                    local_config=str(ROOT / "config.local.toml"), version=__version__,
+                    backup=service.push_status(service.anchors_repo(cfg.anchors_path)).message)
+
+    @exposed
+    def save_theme(self, theme):
+        return appsettings.save_app_settings({"theme": str(theme)})["theme"]
+
+    @exposed
+    def welcome_done(self, seen=True):
+        appsettings.save_app_settings({"welcome_seen": bool(seen)})
+        return True
+
+    @exposed
+    def set_anchors_repo(self, folder):
+        f = appsettings.set_anchors_repo(str(folder))
+        return dict(anchors_file=str(f), anchors_repo=str(f.parent),
+                    backup=service.push_status(f.parent).message)
+
+    @exposed
+    def browse_folder(self, start=""):
+        import webview
+        if self._window is None:
+            return ""
+        picked = self._window.create_file_dialog(webview.FileDialog.FOLDER, directory=str(start or ""))
+        return str(picked[0]) if picked else ""
+
+    @exposed
+    def open_classic(self):
+        exe = Path(sys.executable)
+        pyw = exe.with_name("pythonw.exe") if exe.with_name("pythonw.exe").exists() else exe
+        subprocess.Popen([str(pyw), str(ROOT / "app_gui.py")], cwd=str(ROOT))
+        return True
+
+
+def run_classic() -> None:
+    import app_gui
+    app_gui.main()
+
+
+def main() -> None:
+    try:
+        import webview
+    except Exception as e:   # pywebview not installed: fall back to the classic app
+        log_error("import webview", e)
+        return run_classic()
+    theme = appsettings.load_app_settings()["theme"]
+    dark = theme == "dark" or (theme == "system" and windows_prefers_dark())
+    api = Api()
+    try:
+        win = webview.create_window(TITLE, url=(UI_DIR / "index.html").as_uri(), js_api=api, width=1180, height=800,
+                                    min_size=(900, 620), background_color="#111418" if dark else "#f6f7f9",
+                                    text_select=True)
+        api._window = win
+        webview.start(gui="edgechromium", debug=bool(os.environ.get("AGENT_LEDGER_UI_DEBUG")),
+                      icon=str(ROOT / "assets" / "agent-audit-ledger.ico"))
+    except Exception as e:   # no WebView2 runtime, or it failed to start
+        log_error("webview start", e)
+        run_classic()
+
+
+if __name__ == "__main__":
+    main()

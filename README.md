@@ -173,30 +173,49 @@ Recording never breaks the agent. Ledger failures go to `errors.log`, and outsid
 
 ## Desktop app
 
-For everyday use there is a small window, so you don't need PowerShell. It uses Tkinter from the standard library and calls the same functions as the CLI.
+For everyday use there is a desktop app, so you don't need PowerShell or need to know what a hash chain is. The top of Home says in one sentence whether the log checks out, with one button that fixes the most urgent problem.
 
-![The Agent Audit Ledger window, on synthetic data](docs/app-screenshot.png)
+![Home, with anchors waiting to be pushed (synthetic data)](docs/app-home.png)
 
-Create the shortcuts once:
+Install it once, then create the shortcuts:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[app]"
+```
 
 ```powershell
 pwsh -File scripts\install_shortcuts.ps1
 ```
 
-That puts "Agent Audit Ledger" on your Desktop and in the Start menu. Both start `app_gui.py` with the venv's `pythonw.exe`, so no console window opens. Run the script again after moving the folder, or with `-Remove` to delete both shortcuts.
+That puts "Agent Audit Ledger" on your Desktop and in the Start menu. Both start `app_web.py` with the venv's `pythonw.exe`, so no console window opens. Run the script again after moving the folder, or with `-Remove` to delete both shortcuts.
 
-The top of the window shows the chain status, the head, the anchor check, the newest anchor and whether the anchors repo has commits that are not pushed yet. The push status comes from your local git refs, so it doesn't need the network. The buttons:
+The app is a local HTML page in [app_ui/](app_ui/) shown with [pywebview](https://pywebview.flowrl.com/) in Windows' built-in Edge WebView2. There is no web server, nothing loads from the internet, and a Content Security Policy blocks inline scripts. The page calls a Python class (`Api` in `app_web.py`) that uses the same `agent_ledger` functions as the CLI. Every call runs off the UI thread and returns either data or a plain-English error. The full error goes to `errors.log`.
 
-| Button | What it does |
+| Page | What's on it |
 |---|---|
-| Verify (with anchors) | Walks the chain and checks every anchor. Problems are listed in the Output panel |
-| Push anchors | Runs `git -C <anchors repo> push` and shows git's output. It refuses to push this project's own repo |
-| Refresh sessions | Reloads the sessions list |
-| Make report | Writes the report for the selected session to `reports/` and opens it. Tick "AI narrative" to add the LM Studio paragraph (slow) |
-| Sign off... | Asks for the reviewer's name, a conclusion and notes, then records the sign-off. If the session has no report yet, it offers to make one first |
-| Open reports folder | Opens `reports/` in Explorer |
+| Home | The status card (green "Everything checks out", amber for anchors not pushed or protection off, red "Something changed in the log"), counts of sessions to review, and recent sessions. Hashes, entry numbers and paths sit behind Details |
+| Sessions | One card per session with the agent's name, local time, action count and a badge: Needs review, Has exceptions or Signed off. Search and filter |
+| Session | A summary, the six checks in plain words ("Stayed in its folder") with each exception explained, Make report and Sign off. Technical details are collapsed |
+| Reports | Reports you've made, newest first. They open in your default app |
+| Settings | Theme (follows Windows by default) and the anchors repo folder, saved to `config.local.toml` so the hook uses it too |
 
-Each action runs in a background thread, so the window never freezes. Errors show in a message box and go to `errors.log`. The app only writes to the ledger when you sign off.
+![A session with exceptions](docs/app-session.png)
+
+Sign-off needs a current report, just like the CLI. The dialog shows which report you're signing and can make one first.
+
+![The sign-off dialog](docs/app-signoff.png)
+
+![Home in dark mode](docs/app-dark.png)
+
+The first start shows a 3-step welcome. Animations are short (150 to 250 ms) and turn off when Windows' "Animation effects" setting is off. The app only writes to the ledger when you sign off or anchor.
+
+Every color, size, font and animation time is a CSS variable in [app_ui/tokens.css](app_ui/tokens.css), with light and dark sets. Another app can link that one file and get the same look.
+
+**Classic app.** The earlier Tkinter window is still there as `app_gui.py`, and it needs nothing outside the standard library. `app_web.py` opens it automatically if pywebview or WebView2 is missing, and Settings has a button for it. To point the shortcuts at it, run `pwsh -File scripts\install_shortcuts.ps1 -Classic`.
+
+![The classic app, on synthetic data](docs/app-screenshot.png)
+
+App preferences (theme, whether you've seen the welcome, the last reviewer name) are stored in `app_settings.json`, which is gitignored.
 
 ## Controls
 
@@ -263,7 +282,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 
 ## Tests
 
-150 tests, run with `pytest`. They cover:
+185 tests, run with `pytest`. They cover:
 
 - A clean chain verifies, and the hash formula matches this README.
 - Editing a payload directly in SQLite (triggers dropped first) fails at exactly that seq. So do edits to the payload hash or the actor.
@@ -272,7 +291,8 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 - The hook: every event type from sample JSON on stdin, silent stdout, exit 0 on malformed input with the error logged, automatic anchoring and commit at SessionEnd.
 - Every control has a passing case and an exception case.
 - Report, sign-off (including stale and mismatched reports), export, and the wrapper against a fake LLM server.
-- The desktop app's logic: status, push status and pushing against a local bare repo, sessions, report and sign-off. A smoke test opens the real window and checks it loads.
+- The desktop app's logic: status, push status and pushing against a local bare repo, sessions, report and sign-off. A smoke test opens the classic window and checks it loads.
+- The new app's plain-English layer: every status-card state and its priority, session badges, friendly names and times, and the Python API called with no window, including friendly errors and that reports can only be opened from `reports/`.
 
 The tests never call a real model.
 
@@ -316,12 +336,16 @@ agent_ledger/
   export.py      CSV and JSONL
   llm.py         small OpenAI-compatible client for LM Studio
   service.py     operations shared by the CLI and the desktop app
-app_gui.py       desktop app (Tkinter)
+  viewmodel.py   plain-English words for the desktop app
+  appsettings.py app preferences and the anchors folder setting
+app_web.py       desktop app (pywebview); falls back to app_gui.py
+app_ui/          the app's HTML, CSS, JS; design tokens in tokens.css
+app_gui.py       classic desktop app (Tkinter)
 ledger_hook.py   fast launcher registered in .claude/settings.json
 controls.toml    control definitions
 config.toml      defaults (personal overrides in config.local.toml)
 examples/        synthetic data generator and sample report
-docs/            claim-verifier integration guide, app screenshot
+docs/            claim-verifier integration guide, app screenshots
 scripts/         shortcut installer, icon generator
 assets/          app icon
 tests/

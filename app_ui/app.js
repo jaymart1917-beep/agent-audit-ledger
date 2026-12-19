@@ -1,0 +1,693 @@
+/* Agent Audit Ledger front end. Plain JS, no libraries, nothing loaded from the web.
+   Talks to Python through window.pywebview.api (see app_web.py). Every string that
+   comes from the ledger is escaped before it reaches the page. */
+"use strict";
+
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const reduceMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const icon = (id, cls = "") => `<svg class="icon ${cls}" aria-hidden="true"><use href="#i-${id}"/></svg>`;
+const plural = (n, w, many) => `${n} ${n === 1 ? w : (many || w + "s")}`;
+
+const state = { page: "home", sessionId: null, filter: "all", query: "", boot: {}, home: null,
+                sessions: null, session: null, busy: 0, nav: 0 };
+
+/* --- talking to Python ----------------------------------------------------------- */
+function apiReady() {
+  return new Promise(resolve => {
+    if (window.pywebview && window.pywebview.api && window.pywebview.api.boot) return resolve();
+    window.addEventListener("pywebviewready", () => resolve(), { once: true });
+  });
+}
+
+async function call(name, ...args) {
+  let r;
+  try {
+    r = await window.pywebview.api[name](...args);
+  } catch (e) {
+    throw new Error("The app couldn't reach its engine. Close it and open it again.");
+  }
+  if (!r || !r.ok) throw new Error((r && r.error) || "Something went wrong.");
+  return r.data;
+}
+
+async function withBusy(fn, btn) {
+  state.busy++;
+  $("#progress").classList.add("on");
+  if (btn) {
+    btn.disabled = true;
+    btn.classList.add("busy");
+    btn.insertAdjacentHTML("afterbegin", '<span class="spinner" aria-hidden="true"></span>');
+  }
+  try {
+    return await fn();
+  } finally {
+    state.busy--;
+    if (!state.busy) $("#progress").classList.remove("on");
+    if (btn && btn.isConnected) {
+      btn.disabled = false;
+      btn.classList.remove("busy");
+      btn.querySelector(".spinner")?.remove();
+    }
+  }
+}
+
+/* --- toasts and modals --------------------------------------------------------------- */
+function toast(kind, title, text = "", action = null) {
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.setAttribute("role", kind === "error" ? "alert" : "status");
+  const ic = { success: "check", error: "octagon", info: "info" }[kind] || "info";
+  el.innerHTML = `${icon(ic)}<div class="toast-body"><div class="toast-title">${esc(title)}</div>
+    ${text ? `<div class="muted">${esc(text)}</div>` : ""}
+    ${action ? `<button class="link" data-t>${esc(action.label)}</button>` : ""}</div>
+    <button class="toast-close" aria-label="Dismiss">${icon("x", "sm")}</button>`;
+  const close = () => { el.classList.add("out"); setTimeout(() => el.remove(), reduceMotion() ? 0 : 200); };
+  el.querySelector(".toast-close").onclick = close;
+  if (action) el.querySelector("[data-t]").onclick = () => { close(); action.fn(); };
+  $("#toasts").append(el);
+  setTimeout(close, kind === "error" ? 8000 : 4500);
+}
+
+function openModal(html, { onClose } = {}) {
+  const ov = document.createElement("div");
+  ov.className = "overlay";
+  ov.innerHTML = `<div class="modal" role="dialog" aria-modal="true">${html}</div>`;
+  const close = () => {
+    if (!ov.isConnected) return;
+    ov.classList.add("out");
+    document.removeEventListener("keydown", onKey);
+    setTimeout(() => ov.remove(), reduceMotion() ? 0 : 150);
+    onClose && onClose();
+  };
+  const onKey = e => { if (e.key === "Escape") close(); };
+  ov.addEventListener("mousedown", e => { if (e.target === ov) close(); });
+  ov.addEventListener("click", e => { if (e.target.closest("[data-close]")) close(); });
+  document.addEventListener("keydown", onKey);
+  $("#modal-root").append(ov);
+  setTimeout(() => ov.querySelector("input, textarea, button.primary")?.focus(), 30);
+  return { el: ov, close };
+}
+
+function showOutput(title, text) {
+  openModal(`<div class="modal-head"><h2>${esc(title)}</h2></div>
+    <div class="modal-body"><pre class="output">${esc(text)}</pre></div>
+    <div class="modal-foot"><button class="btn primary" data-close>Close</button></div>`);
+}
+
+/* --- small pieces ---------------------------------------------------------------------- */
+function stagger(root) {
+  $$(".rise", root).forEach((e, i) => e.style.setProperty("--delay", reduceMotion() ? "0ms" : `${Math.min(i, 10) * 35}ms`));
+}
+
+function agentLook(name) {
+  if (name === "Claude Code") return { cls: "claude", ic: "terminal" };
+  if (name === "Claim Verifier") return { cls: "claim", ic: "list-check" };
+  if (name === "Maintenance") return { cls: "maint", ic: "wrench" };
+  return { cls: "", ic: "bolt" };
+}
+
+const badge = b => `<span class="badge ${esc(b.tone)}">${esc(b.label)}</span>`;
+
+function sessionCard(c) {
+  const look = agentLook(c.name);
+  return `<button class="card session-card rise" data-action="open-session" data-id="${esc(c.id)}">
+    <div class="sc-top"><div class="agent-icon ${look.cls}">${icon(look.ic)}</div>
+      <div class="grow"><div class="sc-name">${esc(c.name)}</div><div class="sc-when">${esc(c.when)}</div></div></div>
+    <div class="sc-meta"><span>${icon("bolt", "sm")}${esc(plural(c.actions, "action"))}</span>
+      ${c.duration ? `<span>${icon("clock", "sm")}${esc(c.duration)}</span>` : ""}</div>
+    <div class="sc-foot">${badge(c.badge)}<span class="sc-sub">${esc(c.badge.sub)}</span></div>
+  </button>`;
+}
+
+const skelCard = () => `<div class="card skel-card"><div class="skel skel-line"></div><div class="skel skel-line"></div><div class="skel skel-line"></div></div>`;
+
+function errorBlock(msg) {
+  return `<div class="card empty rise">${icon("octagon")}<h3>Couldn't load this</h3><p>${esc(msg)}</p>
+    <p class="faint">Details were saved to errors.log.</p><br><button class="btn" data-action="retry">${icon("refresh")}Try again</button></div>`;
+}
+
+function greeting() {
+  const h = new Date().getHours();
+  return h < 5 ? "Good evening" : h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening";
+}
+
+function applyTheme(t) {
+  if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+  else delete document.documentElement.dataset.theme;
+}
+
+function updateChrome(home) {
+  const lvl = home.state.level;
+  const short = { green: "All good", amber: "Needs attention", red: "Problem found" }[lvl];
+  $("#health").innerHTML = `<span class="dot ${lvl}"></span><span>${esc(short)}</span>`;
+  const n = home.counts.review + home.counts.exceptions;
+  const nav = $("#nav-review");
+  nav.textContent = n;
+  nav.classList.toggle("hidden", !n);
+}
+
+/* --- navigation ------------------------------------------------------------------------- */
+async function go(page, params = {}) {
+  state.page = page;
+  if (params.id) state.sessionId = params.id;
+  if (params.filter) state.filter = params.filter;
+  const navPage = page === "session" ? "sessions" : page;
+  $$(".nav-item").forEach(b => b.setAttribute("aria-current", b.dataset.page === navPage ? "page" : "false"));
+  const el = $("#page");
+  const token = ++state.nav;
+  if (!reduceMotion() && el.innerHTML.trim()) {
+    el.classList.remove("enter");
+    el.classList.add("leave");
+    await sleep(140);
+    if (token !== state.nav) return;
+  }
+  el.classList.remove("leave");
+  $("#main").scrollTop = 0;
+  const p = pages[page](el, token);
+  el.classList.remove("enter");
+  void el.offsetWidth;
+  el.classList.add("enter");
+  return p;
+}
+const stale = token => token !== state.nav;
+
+/* --- Home ---------------------------------------------------------------------------------- */
+const FIX_ICON = { verify: "refresh", push: "cloud", anchor: "anchor", protect: "lock", settings: "sliders" };
+
+function statusCard(s, justVerified = false) {
+  const ic = { green: "shield", amber: "alert", red: "octagon" }[s.level];
+  const check = justVerified && s.level === "green";
+  const iconHtml = check
+    ? `<svg class="icon check-draw" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`
+    : icon(ic);
+  const extra = s.level !== "green" && s.action.id !== "verify"
+    ? `<button class="btn ghost" data-action="fix" data-fix="verify">${icon("refresh")}Check again</button>` : "";
+  return `<section class="card status ${esc(s.level)} rise" aria-live="polite">
+    <div class="status-row">
+      <div class="status-icon ${check ? "pop" : ""}">${iconHtml}</div>
+      <div class="grow">
+        <h2 class="status-title">${esc(s.title)}</h2>
+        <p class="status-msg">${esc(s.message)}</p>
+        <div class="status-actions">
+          <button class="btn primary" data-action="fix" data-fix="${esc(s.action.id)}">${icon(FIX_ICON[s.action.id] || "refresh")}${esc(s.action.label)}</button>${extra}
+        </div>
+        <button class="expander-btn" data-action="toggle" aria-expanded="false">Details ${icon("chev-d", "sm")}</button>
+        <div class="expander"><div><dl class="details-grid">
+          ${s.details.map(d => `<dt>${esc(d.label)}</dt><dd>${esc(d.value)}</dd>`).join("")}
+        </dl></div></div>
+      </div>
+    </div>
+  </section>`;
+}
+
+function homeBody(d, justVerified) {
+  const stat = (n, label, tone, filter) => `<button class="card stat rise" data-action="nav" data-page="sessions" data-filter="${filter}">
+    <div class="stat-num">${n}</div><div class="stat-label"><span class="dot ${tone}"></span>${label}</div></button>`;
+  return `${statusCard(d.state, justVerified)}
+    <div class="stats">
+      ${stat(d.counts.review, "Need your review", "blue-dot", "review")}
+      ${stat(d.counts.exceptions, "Have exceptions", "amber", "exceptions")}
+      ${stat(d.counts.signed, "Signed off", "green", "signed")}
+    </div>
+    <h2 class="section-title">Recent sessions ${d.total > 4 ? `<button class="link" data-action="nav" data-page="sessions">See all ${d.total} ${icon("chev-r", "sm")}</button>` : ""}</h2>
+    ${d.recent.length ? `<div class="grid">${d.recent.map(sessionCard).join("")}</div>`
+      : `<div class="card empty">${icon("stack")}<h3>No sessions yet</h3><p>Sessions appear here once Claude Code or one of your agents runs with the ledger switched on.</p></div>`}`;
+}
+
+async function renderHome(el, token, justVerified = false) {
+  const head = `<div class="page-head"><div><h1 class="page-title">${greeting()}</h1>
+    <p class="page-sub">Here's where your AI agents' audit log stands.</p></div></div>`;
+  if (!state.home) {
+    el.innerHTML = `${head}<div class="skel skel-status"></div>
+      <div class="stats">${'<div class="card skel-card"><div class="skel skel-line"></div><div class="skel skel-line"></div></div>'.repeat(3)}</div>
+      <h2 class="section-title">Recent sessions</h2><div class="grid">${skelCard().repeat(4)}</div>`;
+  } else {
+    el.innerHTML = head + homeBody(state.home, false);
+    stagger(el);
+  }
+  try {
+    const d = await call("home");
+    if (stale(token)) return;
+    state.home = d;
+    updateChrome(d);
+    el.innerHTML = head + homeBody(d, justVerified);
+    stagger(el);
+  } catch (e) {
+    if (!stale(token)) el.innerHTML = head + errorBlock(e.message);
+  }
+}
+
+async function fix(kind, btn) {
+  try {
+    if (kind === "settings") return go("settings");
+    if (kind === "verify") {
+      const d = await withBusy(() => call("home"), btn);
+      state.home = d;
+      updateChrome(d);
+      if (state.page === "home") { $("#page").innerHTML = $("#page .page-head").outerHTML + homeBody(d, true); stagger($("#page")); }
+      if (d.state.level === "green") toast("success", "Everything checks out", "Nothing in the log has changed.");
+      else toast(d.state.level === "red" ? "error" : "info", d.state.title, d.state.message);
+      return;
+    }
+    if (kind === "push") {
+      const r = await withBusy(() => call("push"), btn);
+      if (r.pushed) toast("success", "Anchors pushed to GitHub", "There's now a copy off this PC.", { label: "View git output", fn: () => showOutput("Push output", r.output) });
+      else toast("error", "The push didn't go through", "Git reported a problem.", { label: "View git output", fn: () => showOutput("Push output", r.output) });
+    } else if (kind === "anchor") {
+      const r = await withBusy(() => call("anchor"), btn);
+      toast("success", r.written ? "Anchor saved" : "Already anchored",
+            r.commit ? `Committed in the anchors repo (${r.commit}). Push it when you're ready.` : "");
+    } else if (kind === "protect") {
+      const r = await withBusy(() => call("protect"), btn);
+      toast("success", "Write protection is back on", r.restored.length ? `Restored ${r.restored.length} guard(s).` : "");
+    }
+    await refreshHomeQuietly();
+  } catch (e) {
+    toast("error", "That didn't work", e.message);
+  }
+}
+
+async function refreshHomeQuietly() {
+  try {
+    const d = await call("home");
+    state.home = d;
+    updateChrome(d);
+    if (state.page === "home") { $("#page").innerHTML = $("#page .page-head").outerHTML + homeBody(d, false); stagger($("#page")); }
+  } catch (e) { /* the next navigation shows the error */ }
+}
+
+/* --- Sessions --------------------------------------------------------------------------- */
+const FILTERS = [["all", "All"], ["review", "Needs review"], ["exceptions", "Has exceptions"], ["signed", "Signed off"]];
+
+function sessionsGrid() {
+  const q = state.query.trim().toLowerCase();
+  const list = (state.sessions || []).filter(c =>
+    (state.filter === "all" || c.badge.kind === state.filter) &&
+    (!q || `${c.name} ${c.when} ${c.id} ${c.badge.label}`.toLowerCase().includes(q)));
+  if (!list.length) {
+    return `<div class="card empty rise">${icon("search")}<h3>Nothing here</h3>
+      <p>${state.sessions && state.sessions.length ? "No sessions match. Try another filter." : "No sessions have been recorded yet."}</p></div>`;
+  }
+  return `<div class="grid">${list.map(sessionCard).join("")}</div>`;
+}
+
+function chips() {
+  const count = k => k === "all" ? (state.sessions || []).length : (state.sessions || []).filter(c => c.badge.kind === k).length;
+  return FILTERS.map(([k, label]) => `<button class="chip" data-action="filter" data-filter="${k}" aria-pressed="${state.filter === k}">
+    ${label}${state.sessions ? ` <span class="faint">${count(k)}</span>` : ""}</button>`).join("");
+}
+
+async function renderSessions(el, token) {
+  el.innerHTML = `<div class="page-head"><div><h1 class="page-title">Sessions</h1>
+      <p class="page-sub">Each time an agent ran. Open one to review it and sign off.</p></div></div>
+    <div class="toolbar"><label class="search">${icon("search", "sm")}<input id="search" placeholder="Search sessions" value="${esc(state.query)}" aria-label="Search sessions"></label>
+      <div class="chips" id="chips">${chips()}</div></div>
+    <div id="sessions-list">${state.sessions ? sessionsGrid() : `<div class="grid">${skelCard().repeat(6)}</div>`}</div>`;
+  stagger(el);
+  let t;
+  $("#search").addEventListener("input", e => {
+    clearTimeout(t);
+    t = setTimeout(() => { state.query = e.target.value; $("#sessions-list").innerHTML = sessionsGrid(); stagger($("#sessions-list")); }, 120);
+  });
+  try {
+    const list = await call("sessions");
+    if (stale(token)) return;
+    state.sessions = list;
+    $("#chips").innerHTML = chips();
+    $("#sessions-list").innerHTML = sessionsGrid();
+    stagger($("#sessions-list"));
+  } catch (e) {
+    if (!stale(token)) $("#sessions-list").innerHTML = errorBlock(e.message);
+  }
+}
+
+/* --- One session ------------------------------------------------------------------------ */
+function reportLine(r) {
+  if (r.state === "current") {
+    return `<div class="card report-line">${icon("file")}<div class="grow">Report made ${esc(r.made)}. It covers everything in this session.</div>
+      <button class="btn sm" data-action="open-report" data-name="${esc(r.name)}">${icon("open", "sm")}Open report</button></div>`;
+  }
+  const text = r.state === "stale"
+    ? "The report is out of date. This session changed after it was made."
+    : "No report yet. Make one to read the full details before you sign off.";
+  return `<div class="card report-line">${icon(r.state === "stale" ? "alert" : "info")}<div class="grow">${text}</div>
+    ${r.state === "stale" ? `<button class="btn sm ghost" data-action="open-report" data-name="${esc(r.name)}">Open old report</button>` : ""}</div>`;
+}
+
+function checkRow(c) {
+  const findings = c.findings.map(f => `<div class="finding"><code>${esc(f.text)}</code>
+      <div class="faint">Log ${f.entries.length === 1 ? "entry" : "entries"} ${esc(f.entries.join(", "))}</div></div>`).join("");
+  return `<div class="check ${c.ok ? "ok" : "bad"}">
+    <button class="check-row" ${c.ok ? 'tabindex="-1"' : 'data-action="toggle-check" aria-expanded="false"'}>
+      <span class="check-mark">${icon(c.ok ? "check" : "alert")}</span>
+      <span class="check-body"><span class="check-title">${esc(c.title)}</span><span class="check-text">${esc(c.text)}</span></span>
+      <span class="check-side"><span>${esc(c.count)}</span>
+        <span class="badge ${c.ok ? "green" : "amber"}">${c.ok ? "Passed" : plural(c.findings.length, "issue")}</span>
+        ${c.ok ? "" : icon("chev-d", "sm")}</span>
+    </button>
+    ${c.ok ? "" : `<div class="expander"><div><div class="findings">${c.note ? `<div class="note">${icon("info", "sm")}${esc(c.note)}</div>` : ""}${findings}</div></div></div>`}
+  </div>`;
+}
+
+function sessionBody(d) {
+  const look = agentLook(d.name);
+  const history = d.signoffs.length ? `<h2 class="section-title">Sign-offs</h2><div class="history">
+    ${d.signoffs.map(s => `<div class="card history-item rise">${icon("pen")}<div class="grow">
+      <div><strong>${esc(s.conclusion)}</strong> by ${esc(s.reviewer)}</div>
+      <div class="muted">${esc(s.when)}</div>${s.notes ? `<p class="muted">${esc(s.notes)}</p>` : ""}</div></div>`).join("")}</div>` : "";
+  return `<button class="btn ghost sm back" data-action="nav" data-page="sessions">${icon("chev-l", "sm")}All sessions</button>
+    <div class="session-head rise">
+      <div class="agent-icon ${look.cls}">${icon(look.ic, "lg")}</div>
+      <div class="grow"><h1 class="page-title">${esc(d.name)} ${badge(d.badge)}</h1>
+        <div class="muted">${esc(d.when)}${d.duration ? ` · ${esc(d.duration)}` : ""}${d.badge.sub ? ` · ${esc(d.badge.sub)}` : ""}</div></div>
+      <div class="head-actions">
+        <button class="btn" data-action="make-report">${icon("file")}Make report</button>
+        <button class="btn ${d.badge.kind === "signed" ? "" : "primary"}" data-action="sign-off">${icon("pen")}${d.badge.kind === "signed" ? "Sign off again" : "Sign off"}</button>
+      </div>
+    </div>
+    ${reportLine(d.report)}
+    <label class="check-toggle narrative-toggle"><input type="checkbox" id="narrative"> Add an AI-written summary to the report (slow, needs LM Studio)</label>
+    <div class="tiles">${d.summary.map(s => `<div class="card tile rise"><div class="tile-num">${esc(s.value)}</div><div class="tile-label">${esc(s.label)}</div></div>`).join("")}</div>
+    <h2 class="section-title">Checks <span class="muted">${d.passed} of ${d.total} passed</span></h2>
+    <div class="card checks rise">${d.checks.map(checkRow).join("")}</div>
+    ${history}
+    <button class="expander-btn" data-action="toggle" aria-expanded="false">Technical details ${icon("chev-d", "sm")}</button>
+    <div class="expander"><div><dl class="details-grid">
+      <dt>Session ID</dt><dd>${esc(d.id)}</dd><dt>Agent ID</dt><dd>${esc(d.agent)}</dd>
+      ${d.cwd ? `<dt>Working folder</dt><dd>${esc(d.cwd)}</dd>` : ""}
+      <dt>Websites</dt><dd>${esc(d.hosts.join(", ") || "none")}</dd>
+      <dt>Started</dt><dd>${esc(d.started)}</dd><dt>Last activity</dt><dd>${esc(d.last)}</dd>
+      <dt>Report file</dt><dd>${esc(d.report.path)}</dd>
+    </dl></div></div>`;
+}
+
+async function renderSession(el, token) {
+  el.innerHTML = `<button class="btn ghost sm back" data-action="nav" data-page="sessions">${icon("chev-l", "sm")}All sessions</button>
+    <div class="skel skel-line" ></div><div class="tiles">${'<div class="card skel-card"><div class="skel skel-line"></div></div>'.repeat(5)}</div>
+    <div class="card skel-card">${'<div class="skel skel-line"></div>'.repeat(6)}</div>`;
+  try {
+    const d = await call("session", state.sessionId);
+    if (stale(token)) return;
+    state.session = d;
+    el.innerHTML = sessionBody(d);
+    stagger(el);
+  } catch (e) {
+    if (!stale(token)) el.innerHTML = errorBlock(e.message);
+  }
+}
+
+async function reloadSession() {
+  const d = await call("session", state.sessionId);
+  state.session = d;
+  if (state.page === "session") {
+    const keep = $("#narrative")?.checked;
+    $("#page").innerHTML = sessionBody(d);
+    if (keep) $("#narrative").checked = true;
+  }
+  return d;
+}
+
+async function makeReport(btn, quiet = false) {
+  const narrative = !!$("#narrative")?.checked;
+  try {
+    const r = await withBusy(() => call("make_report", state.sessionId, narrative), btn);
+    if (!quiet) toast("success", "Report ready", `${r.name} opened in your default app.`);
+    await reloadSession();
+    state.sessions = null;
+    return r;
+  } catch (e) {
+    if (!quiet) toast("error", "Couldn't make the report", e.message);
+    throw e;
+  }
+}
+
+/* --- Sign-off dialog --------------------------------------------------------------------- */
+const CONCLUSIONS = [
+  ["approved", "Approved", "Everything in this session looks right."],
+  ["approved-with-exceptions", "Approved with exceptions", "Fine overall. The exceptions were expected or are being handled."],
+  ["rejected", "Rejected", "Something here isn't acceptable and needs follow-up."],
+];
+
+function signoffReportNote(r) {
+  if (r.state === "current") {
+    return `<div class="note green">${icon("check", "sm")}<div>You're signing off on the report made ${esc(r.made)}.
+      <button class="link" data-action="open-report" data-name="${esc(r.name)}">Open it</button></div></div>`;
+  }
+  return `<div class="note amber">${icon("alert", "sm")}<div class="grow">${r.state === "stale"
+    ? "The report is out of date. Make it again and read it before signing off."
+    : "There's no report yet. A sign-off has to point at the report you read."}
+    <div><br><button class="btn sm" data-modal-report>${icon("file", "sm")}Make report now</button></div></div></div>`;
+}
+
+function openSignoff() {
+  const d = state.session;
+  if (!d) return;
+  const html = `<div class="modal-head"><h2>Sign off this session</h2>
+      <p class="muted">${esc(d.name)} · ${esc(d.when)}</p></div>
+    <form class="modal-body" id="signoff-form" novalidate>
+      <div id="so-report">${signoffReportNote(d.report)}</div>
+      <div class="field"><label for="so-name">Your name</label>
+        <input class="input" id="so-name" autocomplete="name" value="${esc(state.boot.last_reviewer || "")}"></div>
+      <div class="field"><label>Conclusion</label><div class="choices">
+        ${CONCLUSIONS.map(([v, t, s]) => `<label class="choice"><input type="radio" name="concl" value="${v}"
+          ${d.exceptions && v === "approved-with-exceptions" ? "" : ""}><div><strong>${t}</strong><span>${s}</span></div></label>`).join("")}
+      </div></div>
+      <div class="field"><label for="so-notes">Notes <span class="faint">(optional)</span></label>
+        <textarea class="input" id="so-notes" placeholder="What you checked, or what needs follow-up"></textarea></div>
+      <div id="so-error"></div>
+    </form>
+    <div class="modal-foot"><button class="btn ghost" data-close>Cancel</button>
+      <button class="btn primary" id="so-submit" ${d.report.state === "current" ? "" : "disabled"}>${icon("pen")}Sign off</button></div>`;
+  const m = openModal(html);
+  const err = msg => { $("#so-error", m.el).innerHTML = msg ? `<div class="note red">${icon("octagon", "sm")}${esc(msg)}</div>` : ""; };
+
+  m.el.addEventListener("click", async e => {
+    const mk = e.target.closest("[data-modal-report]");
+    if (!mk) return;
+    try {
+      await makeReport(mk, true);
+      $("#so-report", m.el).innerHTML = signoffReportNote(state.session.report);
+      $("#so-submit", m.el).disabled = state.session.report.state !== "current";
+    } catch (ex) { err(ex.message); }
+  });
+
+  const submit = async () => {
+    const name = $("#so-name", m.el).value.trim();
+    const concl = $('input[name="concl"]:checked', m.el)?.value;
+    if (!name) return err("Enter your name.");
+    if (!concl) return err("Choose a conclusion.");
+    err("");
+    try {
+      const r = await withBusy(() => call("sign_off", state.sessionId, name, concl, $("#so-notes", m.el).value), $("#so-submit", m.el));
+      state.boot.last_reviewer = r.reviewer;
+      m.close();
+      toast("success", "Signed off", `${r.conclusion} by ${r.reviewer}.${r.warning ? " " + r.warning : ""}`,
+            { label: "Update the report to show it", fn: () => makeReport() });
+      state.sessions = null;
+      await reloadSession();
+      refreshHomeQuietly();
+    } catch (ex) { err(ex.message); }
+  };
+  $("#so-submit", m.el).onclick = submit;
+  $("#signoff-form", m.el).onsubmit = e => { e.preventDefault(); submit(); };
+}
+
+/* --- Reports ------------------------------------------------------------------------------- */
+async function renderReports(el, token) {
+  el.innerHTML = `<div class="page-head"><div><h1 class="page-title">Reports</h1>
+      <p class="page-sub">Audit reports you've made, newest first. They open in your default app.</p></div>
+      <button class="btn" data-action="open-folder">${icon("folder")}Open folder</button></div>
+    <div id="reports-list" class="card list">${'<div class="row"><div class="grow"><div class="skel skel-line"></div><div class="skel skel-line"></div></div></div>'.repeat(4)}</div>`;
+  try {
+    const rows = await call("reports");
+    if (stale(token)) return;
+    const list = $("#reports-list");
+    if (!rows.length) {
+      list.outerHTML = `<div class="card empty rise">${icon("file")}<h3>No reports yet</h3><p>Open a session and choose Make report.</p></div>`;
+      return;
+    }
+    list.innerHTML = rows.map(r => `<div class="row rise"><div class="file-icon">${icon("file")}</div>
+      <div class="grow"><div class="row-title">${esc(r.title)}</div><div class="row-sub">Made ${esc(r.made)} · ${esc(r.name)}</div></div>
+      <button class="btn sm" data-action="open-report" data-name="${esc(r.name)}">${icon("open", "sm")}Open</button></div>`).join("");
+    stagger(list);
+  } catch (e) {
+    if (!stale(token)) $("#reports-list").outerHTML = errorBlock(e.message);
+  }
+}
+
+/* --- Settings ------------------------------------------------------------------------------ */
+async function renderSettings(el, token) {
+  el.innerHTML = `<div class="page-head"><div><h1 class="page-title">Settings</h1></div></div><div class="settings">${skelCard().repeat(3)}</div>`;
+  let s;
+  try { s = await call("settings"); } catch (e) { if (!stale(token)) el.innerHTML = errorBlock(e.message); return; }
+  if (stale(token)) return;
+  const themeBtn = (v, label, ic) => `<button data-action="theme" data-theme="${v}" aria-pressed="${s.theme === v}">${icon(ic, "sm")}${label}</button>`;
+  el.innerHTML = `<div class="page-head"><div><h1 class="page-title">Settings</h1></div></div>
+  <div class="settings">
+    <section class="card setting rise"><h3>Appearance</h3><p>System follows your Windows light or dark setting.</p>
+      <div class="setting-body"><div class="seg" id="theme-seg">${themeBtn("system", "System", "monitor")}${themeBtn("light", "Light", "sun")}${themeBtn("dark", "Dark", "moon")}</div></div></section>
+
+    <section class="card setting rise"><h3>Anchors backup</h3>
+      <p>Anchors are fingerprints of the log, kept in a separate private git repo and pushed to GitHub.</p>
+      <div class="setting-body">
+        <div class="field"><label for="anchors-repo">Anchors repo folder</label>
+          <div class="input-row"><input class="input mono" id="anchors-repo" value="${esc(s.anchors_repo)}" spellcheck="false">
+            <button class="btn" data-action="browse">${icon("folder")}Browse</button>
+            <button class="btn primary" data-action="save-anchors">Save</button></div></div>
+        <div class="note" id="backup-line">${icon("cloud", "sm")}<span>GitHub copy: ${esc(s.backup || "unknown")}</span></div>
+        ${s.env_override ? `<div class="note amber">${icon("alert", "sm")}The AGENT_LEDGER_ANCHORS environment variable is set, so it overrides this folder.</div>` : ""}
+        <p class="faint">Saved in config.local.toml, so the Claude Code hook uses the same folder.</p>
+      </div></section>
+
+    <section class="card setting rise"><h3>Help</h3>
+      <div class="setting-body"><div class="input-row">
+        <button class="btn" data-action="welcome">${icon("sparkle")}Show the welcome tour</button>
+        <button class="btn" data-action="classic">${icon("monitor")}Open the classic app</button></div></div></section>
+
+    <section class="card setting rise"><h3>About</h3>
+      <div class="setting-body"><dl class="kv"><dt>Version</dt><dd>${esc(s.version)}</dd>
+        <dt>Ledger file</dt><dd class="mono">${esc(s.ledger)}</dd>
+        <dt>Anchors file</dt><dd class="mono">${esc(s.anchors_file)}</dd>
+        <dt>Local settings</dt><dd class="mono">${esc(s.local_config)}</dd></dl></div></section>
+  </div>`;
+  stagger(el);
+}
+
+/* --- Welcome ---------------------------------------------------------------------------------- */
+const WELCOME = [
+  ["book", "What it does", "A log your AI agents can't rewrite",
+   "Every time Claude Code or one of your own agents acts, the app writes it down. Each entry is sealed to the one before it, so a later edit shows up."],
+  ["list-check", "How it checks", "Six plain rules, checked for you",
+   "Each session is checked: did it stay in its folder, avoid risky deletes, use only approved websites, keep passwords out of the log, and more."],
+  ["pen", "What you do", "Review, sign off, back up",
+   "Open a session, read its report and sign off. Now and then, push the anchors to GitHub so there's a copy off this PC."],
+];
+
+function showWelcome() {
+  let step = 0;
+  const root = $("#welcome-root");
+  root.innerHTML = `<div class="welcome" role="dialog" aria-modal="true" aria-label="Welcome"><div class="welcome-card">
+    <div class="welcome-art"><div class="art" id="w-art"></div></div>
+    <div class="welcome-step" id="w-step"></div>
+    <div class="welcome-foot"><div class="dots" id="w-dots">${WELCOME.map(() => "<span></span>").join("")}</div>
+      <div class="input-row"><button class="btn ghost" id="w-back">Back</button><button class="btn primary" id="w-next">Next</button></div></div>
+  </div></div>`;
+  const draw = () => {
+    const [ic, kicker, title, text] = WELCOME[step];
+    $("#w-art").innerHTML = icon(ic);
+    const st = $("#w-step");
+    st.innerHTML = `<div class="welcome-kicker">Step ${step + 1} of 3 · ${kicker}</div><h2>${title}</h2><p>${text}</p>`;
+    st.classList.remove("enter"); void st.offsetWidth; st.classList.add("enter");
+    $$("#w-dots span").forEach((d, i) => d.classList.toggle("on", i === step));
+    $("#w-back").textContent = step ? "Back" : "Skip";
+    $("#w-next").textContent = step === WELCOME.length - 1 ? "Get started" : "Next";
+  };
+  let done = false;
+  const finish = async () => {
+    if (done) return;
+    done = true;
+    const w = $(".welcome", root);
+    w.classList.add("out");
+    setTimeout(() => { root.innerHTML = ""; }, reduceMotion() ? 0 : 200);
+    try { await call("welcome_done", true); } catch (e) { /* not important */ }
+  };
+  $("#w-next").onclick = () => { if (step < WELCOME.length - 1) { step++; draw(); } else finish(); };
+  $("#w-back").onclick = () => { if (step) { step--; draw(); } else finish(); };
+  draw();
+  setTimeout(() => $("#w-next").focus(), 50);
+}
+
+/* --- clicks ------------------------------------------------------------------------------- */
+document.addEventListener("click", async e => {
+  const t = e.target.closest("[data-action]");
+  if (!t) return;
+  const a = t.dataset.action;
+  if (a === "nav") return go(t.dataset.page, t.dataset.filter ? { filter: t.dataset.filter } : {});
+  if (a === "open-session") return go("session", { id: t.dataset.id });
+  if (a === "fix") return fix(t.dataset.fix, t);
+  if (a === "retry") return go(state.page);
+  if (a === "toggle") {
+    const open = t.getAttribute("aria-expanded") !== "true";
+    t.setAttribute("aria-expanded", open);
+    t.nextElementSibling.classList.toggle("open", open);
+    return;
+  }
+  if (a === "toggle-check") {
+    const row = t.closest(".check");
+    const open = !row.classList.contains("open");
+    row.classList.toggle("open", open);
+    t.setAttribute("aria-expanded", open);
+    row.querySelector(".expander").classList.toggle("open", open);
+    return;
+  }
+  if (a === "filter") {
+    state.filter = t.dataset.filter;
+    $$("#chips .chip").forEach(c => c.setAttribute("aria-pressed", c.dataset.filter === state.filter));
+    $("#sessions-list").innerHTML = sessionsGrid();
+    return stagger($("#sessions-list"));
+  }
+  if (a === "make-report") return makeReport(t).catch(() => {});
+  if (a === "sign-off") return openSignoff();
+  if (a === "open-report") {
+    try { await call("open_report", t.dataset.name); } catch (ex) { toast("error", "Couldn't open the report", ex.message); }
+    return;
+  }
+  if (a === "open-folder") {
+    try { await call("open_reports_folder"); } catch (ex) { toast("error", "Couldn't open the folder", ex.message); }
+    return;
+  }
+  if (a === "theme") {
+    try {
+      const th = await call("save_theme", t.dataset.theme);
+      applyTheme(th);
+      $$("#theme-seg button").forEach(b => b.setAttribute("aria-pressed", b.dataset.theme === th));
+    } catch (ex) { toast("error", "Couldn't change the theme", ex.message); }
+    return;
+  }
+  if (a === "browse") {
+    try { const p = await call("browse_folder", $("#anchors-repo").value); if (p) $("#anchors-repo").value = p; }
+    catch (ex) { toast("error", "Couldn't open the folder picker", ex.message); }
+    return;
+  }
+  if (a === "save-anchors") {
+    try {
+      const r = await withBusy(() => call("set_anchors_repo", $("#anchors-repo").value), t);
+      $("#anchors-repo").value = r.anchors_repo;
+      $("#backup-line span").textContent = `GitHub copy: ${r.backup}`;
+      toast("success", "Anchors folder saved", "The app and the Claude Code hook now use it.");
+      state.home = null;
+    } catch (ex) { toast("error", "Couldn't use that folder", ex.message); }
+    return;
+  }
+  if (a === "welcome") return showWelcome();
+  if (a === "classic") {
+    try { await call("open_classic"); toast("info", "Opening the classic app"); } catch (ex) { toast("error", "Couldn't open it", ex.message); }
+  }
+});
+
+$$(".nav-item").forEach(b => b.addEventListener("click", () => go(b.dataset.page)));
+
+const pages = { home: renderHome, sessions: renderSessions, session: renderSession, reports: renderReports, settings: renderSettings };
+
+/* --- start ------------------------------------------------------------------------------------ */
+(async () => {
+  const started = Date.now();
+  const splash = $("#splash");
+  try {
+    await apiReady();
+    state.boot = await call("boot");
+    applyTheme(state.boot.theme);
+    await go("home");
+  } catch (e) {
+    $("#splash-text").textContent = e.message;
+    return;
+  }
+  await sleep(Math.max(0, 450 - (Date.now() - started)));
+  splash.classList.add("gone");
+  if (!state.boot.welcome_seen) setTimeout(showWelcome, reduceMotion() ? 0 : 250);
+})();
+
+window.App = { go, state, showWelcome, openSignoff, fix };   // used by the screenshot script
