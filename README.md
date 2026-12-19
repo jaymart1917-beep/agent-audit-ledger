@@ -171,6 +171,33 @@ Recording never breaks the agent. Ledger failures go to `errors.log`, and outsid
 
 [docs/claim-verifier-integration.md](docs/claim-verifier-integration.md) shows the change for a real agent: 52 lines across 5 files, with no hard dependency.
 
+## Desktop app
+
+For everyday use there is a small window, so you don't need PowerShell. It uses Tkinter from the standard library and calls the same functions as the CLI.
+
+![The Agent Audit Ledger window, on synthetic data](docs/app-screenshot.png)
+
+Create the shortcuts once:
+
+```powershell
+pwsh -File scripts\install_shortcuts.ps1
+```
+
+That puts "Agent Audit Ledger" on your Desktop and in the Start menu. Both start `app_gui.py` with the venv's `pythonw.exe`, so no console window opens. Run the script again after moving the folder, or with `-Remove` to delete both shortcuts.
+
+The top of the window shows the chain status, the head, the anchor check, the newest anchor and whether the anchors repo has commits that are not pushed yet. The push status comes from your local git refs, so it doesn't need the network. The buttons:
+
+| Button | What it does |
+|---|---|
+| Verify (with anchors) | Walks the chain and checks every anchor. Problems are listed in the Output panel |
+| Push anchors | Runs `git -C <anchors repo> push` and shows git's output. It refuses to push this project's own repo |
+| Refresh sessions | Reloads the sessions list |
+| Make report | Writes the report for the selected session to `reports/` and opens it. Tick "AI narrative" to add the LM Studio paragraph (slow) |
+| Sign off... | Asks for the reviewer's name, a conclusion and notes, then records the sign-off. If the session has no report yet, it offers to make one first |
+| Open reports folder | Opens `reports/` in Explorer |
+
+Each action runs in a background thread, so the window never freezes. Errors show in a message box and go to `errors.log`. The app only writes to the ledger when you sign off.
+
 ## Controls
 
 [controls.toml](controls.toml) defines the controls. `audit` tests every session against them. Each result is PASS or EXCEPTION, with the seq numbers of the entries involved, so every exception traces back to evidence. Results come from these rules only, never from an LLM.
@@ -236,7 +263,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 
 ## Tests
 
-137 tests, run with `pytest`. They cover:
+150 tests, run with `pytest`. They cover:
 
 - A clean chain verifies, and the hash formula matches this README.
 - Editing a payload directly in SQLite (triggers dropped first) fails at exactly that seq. So do edits to the payload hash or the actor.
@@ -245,6 +272,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 - The hook: every event type from sample JSON on stdin, silent stdout, exit 0 on malformed input with the error logged, automatic anchoring and commit at SessionEnd.
 - Every control has a passing case and an exception case.
 - Report, sign-off (including stale and mismatched reports), export, and the wrapper against a fake LLM server.
+- The desktop app's logic: status, push status and pushing against a local bare repo, sessions, report and sign-off. A smoke test opens the real window and checks it loads.
 
 The tests never call a real model.
 
@@ -287,11 +315,15 @@ agent_ledger/
   report.py      Markdown report and optional narrative
   export.py      CSV and JSONL
   llm.py         small OpenAI-compatible client for LM Studio
+  service.py     operations shared by the CLI and the desktop app
+app_gui.py       desktop app (Tkinter)
 ledger_hook.py   fast launcher registered in .claude/settings.json
 controls.toml    control definitions
 config.toml      defaults (personal overrides in config.local.toml)
 examples/        synthetic data generator and sample report
-docs/            claim-verifier integration guide
+docs/            claim-verifier integration guide, app screenshot
+scripts/         shortcut installer, icon generator
+assets/          app icon
 tests/
 ```
 

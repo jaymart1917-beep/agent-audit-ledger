@@ -206,10 +206,10 @@ def cmd_audit(args) -> int:
 
 
 def cmd_report(args) -> int:
-    from .audit import audit_sessions
     from .config import ROOT
     from .controls import load_controls
-    from .report import build_report, generate_narrative, narrative_facts, safe_name
+    from .report import safe_name
+    from .service import write_report
     cfg = load_config()
     controls = load_controls(args.controls)
     anchors_path = _anchors_path(args)
@@ -225,52 +225,33 @@ def cmd_report(args) -> int:
         if not ids:
             print("no sessions in scope")
             return 1
-        chain, audits = audit_sessions(led, ids, controls)
-        anchor_check = verify_anchors(led.conn, anchors_path)
-    narrative = model = None
-    if args.narrative:
-        try:
-            narrative, model = generate_narrative(narrative_facts(audits, chain, controls), cfg)
-        except Exception as e:   # the report must not depend on the LLM
-            narrative, model = f"(Narrative unavailable: {e})", "none"
-    md = build_report(audits, chain, anchor_check, anchors_path, controls, scope, title, narrative, model or "")
-    out_dir = Path(args.out) if args.out else ROOT / "reports"
-    stem = safe_name(ids[0]) if args.session else "since-" + safe_name(args.since)
-    path = out_dir / f"{stem}.md"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    path.write_text(md, encoding="utf-8", newline="\n")
-    n_ex = sum(a.exception_count for a in audits)
-    print(f"Report: {path}")
-    print(f"Sessions: {len(audits)}  Chain: {'OK' if chain.ok else 'BROKEN'}  "
-          f"Anchors: {'OK' if anchor_check.ok else 'not OK'}  Exceptions: {n_ex}")
+        out_dir = Path(args.out) if args.out else ROOT / "reports"
+        stem = safe_name(ids[0]) if args.session else "since-" + safe_name(args.since)
+        r = write_report(led, ids, scope, title, out_dir / f"{stem}.md", controls, anchors_path, cfg,
+                         narrative=args.narrative)
+    print(f"Report: {r.path}")
+    print(f"Sessions: {r.sessions}  Chain: {'OK' if r.chain_ok else 'BROKEN'}  "
+          f"Anchors: {'OK' if r.anchors_ok else 'not OK'}  Exceptions: {r.exceptions}")
     return 0
 
 
 def cmd_signoff(args) -> int:
-    from .audit import audit_sessions, record_signoff, resolve_session
-    from .config import ROOT
-    from .controls import load_controls
-    from .report import safe_name
-    controls = load_controls(args.controls)
-    with _ledger(args) as led:
-        try:
-            sid = resolve_session(led, args.session)
-        except LookupError as e:
-            print(e)
-            return 2
-        _chain, (audit,) = audit_sessions(led, [sid], controls)
-        report_path = Path(args.report) if args.report else ROOT / "reports" / f"{safe_name(sid)}.md"
-        try:
-            entry, payload, warning = record_signoff(led, audit, args.reviewer, args.conclusion,
-                                                     args.notes or "", report_path, force=args.force)
-        except (ValueError, FileNotFoundError) as e:
-            print(f"Sign-off not recorded: {e}")
-            return 1
-    print(f"Sign-off recorded: seq {entry.seq}  {entry.entry_hash}")
-    print(f"  {payload['conclusion_label']} by {payload['reviewer']}; report {report_path.name} "
-          f"sha256 {payload['report_sha256'][:16]}")
-    if warning:
-        print(f"  {warning}")
+    from .service import sign_off
+    try:
+        r = sign_off(args.session, args.reviewer, args.conclusion, args.notes or "",
+                     Path(args.report) if args.report else None, db=args.db, force=args.force,
+                     controls_path=args.controls)
+    except LookupError as e:
+        print(e)
+        return 2
+    except (ValueError, FileNotFoundError) as e:
+        print(f"Sign-off not recorded: {e}")
+        return 1
+    print(f"Sign-off recorded: seq {r.seq}  {r.entry_hash}")
+    print(f"  {r.conclusion_label} by {r.reviewer}; report {r.report_path.name} "
+          f"sha256 {r.report_sha256[:16]}")
+    if r.warning:
+        print(f"  {r.warning}")
     print("Regenerate the report to show the recorded sign-off.")
     return 0
 

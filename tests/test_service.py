@@ -1,0 +1,148 @@
+"""Non-GUI logic behind the desktop app (agent_ledger/service.py)."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from agent_ledger import service
+from agent_ledger.anchor import commit_anchor, write_anchor
+from agent_ledger.config import ROOT
+from agent_ledger.store import Ledger
+
+from conftest import bypass_triggers, fill
+
+GIT_ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+           "GIT_TERMINAL_PROMPT": "0"}
+
+
+def git(*args, cwd=None):
+    return subprocess.run(["git", *args], cwd=cwd, env=GIT_ENV, capture_output=True, text=True, check=True)
+
+
+@pytest.fixture
+def anchors_repo(tmp_path, cfg):
+    """A private anchors repo with a local bare 'origin', like ledger-anchors."""
+    repo, bare = cfg.anchors_path.parent, tmp_path / "remote.git"
+    repo.mkdir(parents=True)
+    git("init", "-q", "-b", "main", str(repo))
+    git("init", "-q", "--bare", str(bare))
+    (repo / "README.md").write_text("anchors\n", encoding="utf-8")
+    git("add", "README.md", cwd=repo)
+    git("commit", "-q", "-m", "start", cwd=repo)
+    git("remote", "add", "origin", str(bare), cwd=repo)
+    git("push", "-q", "-u", "origin", "main", cwd=repo)
+    return repo
+
+
+def _commit_head_anchor(led, cfg, monkeypatch):
+    for k, v in GIT_ENV.items():
+        monkeypatch.setenv(k, v)
+    anchor, _ = write_anchor(led.conn, cfg.anchors_path)
+    commit_anchor(cfg.anchors_path, anchor)
+
+
+def test_status_clean_chain_with_anchor(ledger, cfg):
+    fill(ledger, 4)
+    write_anchor(ledger.conn, cfg.anchors_path)
+    st = service.get_status(cfg=cfg)
+    assert (st.count, st.head_seq, st.chain_ok, st.anchors_ok) == (4, 4, True, True)
+    assert st.last_anchor_seq == 4 and st.last_anchor_at
+    assert st.head_hash == ledger.head()[1] and st.ok
+    assert st.push.state == "not-a-repo"          # anchors folder is not a git repo here
+
+
+def test_status_without_anchors_is_not_ok(ledger, cfg):
+    fill(ledger, 2)
+    st = service.get_status(cfg=cfg)
+    assert st.chain_ok and not st.anchors_ok and not st.ok and st.last_anchor_seq is None
+
+
+def test_status_reports_broken_chain(ledger, cfg):
+    fill(ledger, 5)
+    bypass_triggers(ledger.conn)
+    ledger.conn.execute("UPDATE entries SET payload_json = '{\"i\":99}' WHERE seq = 3")
+    ledger.conn.commit()
+    st = service.get_status(cfg=cfg)
+    assert not st.chain_ok and st.first_broken_seq == 3 and st.problems
+    assert set(st.missing_triggers) == {"entries_no_update", "entries_no_delete", "entries_chain_insert"}
+
+
+def test_push_status_and_push(ledger, cfg, anchors_repo, monkeypatch):
+    assert service.push_status(anchors_repo).state == "up-to-date"
+    fill(ledger, 3)
+    _commit_head_anchor(ledger, cfg, monkeypatch)
+    ps = service.push_status(anchors_repo)
+    assert (ps.state, ps.ahead, ps.upstream) == ("ahead", 1, "origin/main")
+    assert service.get_status(cfg=cfg).push.ahead == 1
+
+    r = service.push_anchors(cfg.anchors_path)
+    assert r.ok, r.output
+    assert "git -C" in r.output and "push" in r.output
+    assert r.status.state == "up-to-date"
+
+
+def test_push_status_without_upstream(tmp_path):
+    repo = tmp_path / "solo"
+    git("init", "-q", "-b", "main", str(repo))
+    assert service.push_status(repo).state == "no-upstream"
+    assert service.push_status(tmp_path / "missing").state == "not-a-repo"
+
+
+def test_push_failure_is_reported_not_raised(ledger, cfg, anchors_repo, monkeypatch, tmp_path):
+    fill(ledger, 2)
+    _commit_head_anchor(ledger, cfg, monkeypatch)
+    git("remote", "set-url", "origin", str(tmp_path / "gone.git"), cwd=anchors_repo)
+    r = service.push_anchors(cfg.anchors_path)
+    assert not r.ok and r.output
+
+
+def test_push_refuses_this_projects_repo():
+    with pytest.raises(RuntimeError, match="refusing"):
+        service.push_anchors(ROOT / "anchors" / "anchors.jsonl")
+
+
+def test_push_refuses_non_repo(cfg):
+    cfg.anchors_path.parent.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="not a git repository"):
+        service.push_anchors(cfg.anchors_path)
+
+
+def test_sessions_report_and_signoff(ledger, cfg, tmp_path):
+    fill(ledger, 3, session="alpha-111")
+    fill(ledger, 2, session="beta-222")
+    rows = service.list_sessions(cfg=cfg)
+    assert [(r.session_id, r.entries, r.signoff) for r in rows] == [("alpha-111", 3, ""), ("beta-222", 2, "")]
+
+    out = tmp_path / "reports"
+    rep = service.make_session_report("alpha", cfg=cfg, out_dir=out)      # unique prefix works
+    assert rep.path == out / "alpha-111.md" and rep.path.is_file()
+    assert rep.sessions == 1 and rep.chain_ok
+    assert "Agent audit report: session alpha-111" in rep.path.read_text(encoding="utf-8")
+
+    so = service.sign_off("alpha-111", "Test Reviewer", "approved", "looks fine", rep.path, cfg=cfg)
+    assert so.seq == 6 and so.conclusion_label == "Approved" and so.reviewer == "Test Reviewer"
+    assert [r.signoff for r in service.list_sessions(cfg=cfg)] == ["Approved", ""]
+
+
+def test_signoff_refusals(ledger, cfg, tmp_path):
+    fill(ledger, 2, session="gamma")
+    with pytest.raises(ValueError, match="reviewer"):
+        service.sign_off("gamma", "  ", "approved", cfg=cfg)
+    with pytest.raises(FileNotFoundError):
+        service.sign_off("gamma", "R", "approved", report_path=tmp_path / "nope.md", cfg=cfg)
+    rep = service.make_session_report("gamma", cfg=cfg, out_dir=tmp_path)
+    fill(ledger, 1, session="gamma")                                     # new activity after the report
+    with pytest.raises(ValueError):
+        service.sign_off("gamma", "R", "approved", report_path=rep.path, cfg=cfg)
+    with pytest.raises(LookupError):
+        service.make_session_report("no-such-session", cfg=cfg, out_dir=tmp_path)
+
+
+def test_report_path_for_is_safe():
+    p = service.report_path_for("a/b:c", Path("x"))
+    assert p.parent == Path("x") and "/" not in p.name and ":" not in p.name
