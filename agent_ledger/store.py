@@ -67,12 +67,14 @@ class Entry(NamedTuple):
         return dict(self._asdict())
 
 
-def connect(db_path: Path | str, busy_timeout_ms: int = 3000) -> sqlite3.Connection:
+def connect(db_path: Path | str, busy_timeout_ms: int = 3000,
+            check_same_thread: bool = True) -> sqlite3.Connection:
     """Open the ledger, creating the schema if needed. Autocommit mode:
     transactions are explicit (BEGIN IMMEDIATE in append)."""
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=busy_timeout_ms / 1000, isolation_level=None)
+    conn = sqlite3.connect(str(db_path), timeout=busy_timeout_ms / 1000, isolation_level=None,
+                           check_same_thread=check_same_thread)
     conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
     if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
         conn.execute("PRAGMA journal_mode = WAL")
@@ -99,10 +101,11 @@ def missing_triggers(conn: sqlite3.Connection) -> list[str]:
 
 
 class Ledger:
-    def __init__(self, db_path: Path | str | None = None, cfg: Config | None = None):
+    def __init__(self, db_path: Path | str | None = None, cfg: Config | None = None,
+                 check_same_thread: bool = True):
         self.cfg = cfg or load_config()
         self.db_path = Path(db_path) if db_path else self.cfg.db_path
-        self.conn = connect(self.db_path, self.cfg.busy_timeout_ms)
+        self.conn = connect(self.db_path, self.cfg.busy_timeout_ms, check_same_thread)
 
     def close(self) -> None:
         self.conn.close()

@@ -77,6 +77,7 @@ def test_wrapper_report_has_llm_table(synth):
     md = (synth["out"] / f"{synthetic.WRAPPER}.md").read_text(encoding="utf-8")
     assert "**LLM calls** (3)" in md
     assert "| `synthetic-local-8b` | 3 | 2742 | 445 | 7.0 | 0 |" in md
+    assert "Claude Code:" not in md                    # wrapper sessions get no Claude Code line
 
 
 def test_since_report_covers_all_sessions(synth):

@@ -73,8 +73,9 @@ def _activity(audits: list[SessionAudit], cfg: dict) -> list[str]:
     lines.append("")
 
     # Prompts / turns / model (Claude Code)
-    prompts = sum(1 for a in audits for e in a.session.activity if e.event_type == "UserPromptSubmit")
-    models = sorted({str(a.session.payloads[e.seq].get("model")) for a in audits for e in a.session.activity
+    cc = [(a, e) for a in audits for e in a.session.activity if e.agent == "claude-code"]
+    prompts = sum(1 for _, e in cc if e.event_type == "UserPromptSubmit")
+    models = sorted({str(a.session.payloads[e.seq].get("model")) for a, e in cc
                      if a.session.payloads[e.seq].get("model")})
     tool_counts = Counter(tc.name for a in audits for tc in a.session.tool_calls)
     if tool_counts:
@@ -140,7 +141,7 @@ def _activity(audits: list[SessionAudit], cfg: dict) -> list[str]:
                          for m, r in sorted(agg.items())])
     else:
         lines.append("None recorded by the wrapper.")
-    if prompts or models:
+    if cc:
         lines += ["", f"Claude Code: {prompts} user prompt(s); model(s): {', '.join(code(m) for m in models) or 'not reported'}. "
                       "Claude Code hooks do not report token usage."]
     lines.append("")
