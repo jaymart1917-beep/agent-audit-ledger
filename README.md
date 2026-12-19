@@ -1,0 +1,300 @@
+# agent-audit-ledger
+
+A tamper-evident, append-only audit ledger for AI agents.
+
+It records what an agent did: prompts, tool calls, inputs and outputs, file writes, shell commands, network requests and LLM calls. Every entry is chained to the one before it with SHA-256, so an edit after the fact shows up. The log is then tested against controls you define, and the result is an audit report a human reviewer can sign off on.
+
+It runs locally and costs nothing. Python standard library and SQLite only. An optional summary paragraph can come from a local model in LM Studio, but nothing else depends on it.
+
+See [examples/sample_report.md](examples/sample_report.md) for a full report, built from synthetic data.
+
+## Why
+
+AI agents now run shell commands, edit files and call APIs on our behalf. Their own logs are built for debugging. They answer "what went wrong?" for the engineer who wrote the agent.
+
+An auditor asks different questions:
+
+- Can I trust this log, or could it have been edited?
+- Is it complete? Did every action that started get recorded as finishing?
+- Did the agent stay inside its boundaries: its folder, its allowed hosts, no destructive commands?
+- Did any secrets end up in the record?
+- Who reviewed this, when, and what did they conclude?
+
+That is assurance over AI agents, in the same shape as an audit trail plus controls testing for any other system. This project is a small, working version of it for one person's agents: Claude Code sessions and my own Python agents.
+
+## How it works
+
+```
+ Claude Code session                    Your Python agent
+ (hooks in .claude/settings.json)       (with ledger.session(...))
+        |  hook JSON on stdin                  |  record(), traced_chat()
+        v                                      v
+   ledger_hook.py ----->  redact -> truncate -> canonical JSON -> SHA-256
+                                          |
+                                          v
+                ledger.db  (SQLite, triggers reject UPDATE and DELETE)
+                seq | ts | session_id | agent | event_type | actor |
+                payload_json | payload_sha256 | prev_hash | entry_hash
+                                          |
+          +-------------------------------+------------------------------+
+          v                               v                              v
+       verify                          anchor                      audit / report
+  walk the chain, report        head -> anchors.jsonl in a     controls.toml C1-C6
+  gaps and the first            private repo -> git commit     -> reports/<session>.md
+  broken seq                    -> git push (off-machine)      -> signoff, chained too
+```
+
+**The chain.** Each entry stores the SHA-256 of its payload and an `entry_hash` over a canonical JSON array of `[seq, ts, session_id, agent, event_type, actor, payload_sha256, prev_hash]`. The first entry links to a fixed genesis hash of 64 zeros. Payloads are canonical JSON: sorted keys, no extra whitespace.
+
+**Append-only.** The code has no update or delete function. SQLite triggers reject `UPDATE` and `DELETE` on `entries`, and reject any `INSERT` that does not extend the current head. `verify` warns if a trigger has been dropped.
+
+**Before anything is written**, payloads are redacted (API keys, tokens, passwords, private keys, JWTs, credentials in URLs, ntfy topics, emails) and long strings are cut to a preview plus the SHA-256 and length of the full text. A `_redactions` count shows a reviewer that redaction happened without showing the secret.
+
+**Parallel writers.** Claude Code fires hooks in parallel. Appends take SQLite's write lock (`BEGIN IMMEDIATE`) so the chain never forks. A test runs 8 writers at once and checks the chain stays gapless.
+
+## Quickstart
+
+Windows 11 and PowerShell 7. Python 3.11 or newer.
+
+```powershell
+git clone https://github.com/jaymart1917-beep/agent-audit-ledger.git C:\Scripts\agent-audit-ledger
+```
+```powershell
+cd C:\Scripts\agent-audit-ledger
+py -3.11 -m venv .venv          # or any Python 3.11+
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+Try it on synthetic data first:
+
+```powershell
+.\.venv\Scripts\python.exe examples\make_synthetic.py my-tests\synthetic.db
+.\.venv\Scripts\python.exe -m agent_ledger --db my-tests\synthetic.db verify
+.\.venv\Scripts\python.exe -m agent_ledger --db my-tests\synthetic.db audit
+.\.venv\Scripts\python.exe -m agent_ledger --db my-tests\synthetic.db report --session synthetic-exceptions
+```
+
+Record an entry by hand. In PowerShell 7 the JSON goes in single quotes, with no backslashes:
+
+```powershell
+.\.venv\Scripts\python.exe -m agent_ledger record --session notes --payload '{"note":"started review"}'
+```
+
+For anything longer, put the JSON in a file, or pipe it in:
+
+```powershell
+@{note = 'started review'; ticket = 42} | ConvertTo-Json | .\.venv\Scripts\python.exe -m agent_ledger record --session notes --payload-file -
+```
+
+## Anchoring
+
+A hash chain proves entries weren't edited relative to each other. It cannot stop someone from rebuilding the whole chain from scratch with new hashes. That rebuilt chain would pass `verify`.
+
+An anchor fixes this. `anchor` writes the current head (seq, entry hash, timestamp) to a file that you commit and push to git. Git history becomes an outside witness. `verify --anchors` then checks that every anchored hash is still in the chain. A rebuilt chain fails.
+
+Keep anchors in a separate **private** repo. They hold only hashes, seq numbers and timestamps, but the timestamps show when you used agents.
+
+One-time setup:
+
+```powershell
+mkdir C:\Scripts\ledger-anchors
+git -C C:\Scripts\ledger-anchors init -b main
+```
+
+Then create a private repo on GitHub, add it as the remote, and create `config.local.toml` (gitignored) next to `config.toml`:
+
+```toml
+[ledger]
+anchors_path = "C:/Scripts/ledger-anchors/anchors.jsonl"
+
+[anchor]
+on_session_end = true   # anchor + git commit automatically when a Claude Code session ends
+```
+
+The routine, for example at the end of each day:
+
+```powershell
+.\.venv\Scripts\python.exe -m agent_ledger verify --anchors
+.\.venv\Scripts\python.exe -m agent_ledger anchor --commit
+git -C C:\Scripts\ledger-anchors push
+```
+
+`anchor --commit` commits only the anchors file, and never pushes. It refuses to commit anchors into this repo. With `on_session_end = true`, the Claude Code hook does the anchor and commit for you at the end of every session, and the push stays a manual step.
+
+## Capturing Claude Code sessions
+
+`ledger_hook.py` reads the hook's JSON from stdin and appends one entry. It never prints anything, always exits 0, and logs any failure to `errors.log`. Claude Code is never blocked by it.
+
+This repo's [.claude/settings.json](.claude/settings.json) registers it for its own sessions, so work on this project is audited too. To capture another project, copy that file into the project's `.claude/` folder and replace `${CLAUDE_PROJECT_DIR}` with absolute paths to this repo:
+
+```json
+{
+  "type": "command",
+  "command": "C:/Scripts/agent-audit-ledger/.venv/Scripts/python.exe",
+  "args": ["-S", "C:/Scripts/agent-audit-ledger/ledger_hook.py"],
+  "async": true,
+  "timeout": 10
+}
+```
+
+Use the full path to the venv's Python. The `python` on your PATH may be a different interpreter. Entries from every project go to the one central `ledger.db` here (override with `AGENT_LEDGER_DB`).
+
+| Event | Recorded as actor | Mode |
+|---|---|---|
+| SessionStart | system | async |
+| UserPromptSubmit | user | async |
+| PreToolUse | claude | async |
+| PostToolUse | claude | async |
+| PostToolUseFailure | claude | async |
+| Stop | claude | async |
+| SessionEnd | system | waits (15 s timeout), then anchors and commits |
+
+Each hook call takes about 190 ms on my machine, and most of that is Python starting. Async hooks mean Claude Code doesn't wait for any of it. SessionEnd waits so the anchor is written before Claude Code exits. That step takes about 0.9 s.
+
+## Your own Python agents
+
+```python
+import agent_ledger as ledger
+
+with ledger.session(agent="my-agent"):
+    ledger.record_tool("search", {"q": "residual networks"}, status="ok")
+    ledger.record_http("GET", "https://api.crossref.org/works?query=...", 200, 310)
+    reply = ledger.traced_chat("http://localhost:1234/v1",
+                               [{"role": "user", "content": "Summarize this abstract."}])
+    ledger.record_file_write("out/report.md", 4210)
+```
+
+`session()` writes `session_start` and `session_end` (with status `error` and the exception if the agent crashed, and the exception is still raised). `traced_chat()` records an `llm_call` with the model, the SHA-256 of the prompt messages and of the response, token usage and latency. Prompt and response text are left out unless you pass `include_text=True`. `trace_llm()` does the same for an existing function that posts an OpenAI-style request.
+
+Recording never breaks the agent. Ledger failures go to `errors.log`, and outside a session every helper does nothing.
+
+[docs/claim-verifier-integration.md](docs/claim-verifier-integration.md) shows the change for a real agent: 52 lines across 5 files, with no hard dependency.
+
+## Controls
+
+[controls.toml](controls.toml) defines the controls. `audit` tests every session against them. Each result is PASS or EXCEPTION, with the seq numbers of the entries involved, so every exception traces back to evidence. Results come from these rules only, never from an LLM.
+
+| Control | Exception when |
+|---|---|
+| **C1** Chain integrity | `verify` finds any problem in the chain |
+| **C2** Completeness | a PreToolUse has no PostToolUse or PostToolUseFailure, or an outcome has no start (paired by `tool_use_id`) |
+| **C3** Scope | a file write lands outside the session's working directory or an allowed root |
+| **C4** Destructive commands | a shell command matches a pattern: `rm -rf`, `Remove-Item -Recurse`, `del /s`, `git push --force`, `git reset --hard`, `format`, `DROP TABLE` and others |
+| **C5** Network | a URL's host is not on the allowlist |
+| **C6** Secrets | a stored payload still matches a secret pattern after redaction |
+
+C6 matters when patterns change. If a new pattern is added later, C6 finds the old entries that would now be redacted. It reports the kind of secret and never the value.
+
+## Reports and sign-off
+
+```powershell
+.\.venv\Scripts\python.exe -m agent_ledger sessions
+.\.venv\Scripts\python.exe -m agent_ledger report --session <id or unique prefix>
+.\.venv\Scripts\python.exe -m agent_ledger report --since 2026-12-01
+```
+
+A report has a header (agent, session, period covered, entry count, head hash, chain status, anchor status), an activity summary (events, tools, files, commands, network hosts, LLM calls and tokens), the controls matrix, the exceptions in detail, and a sign-off block.
+
+```powershell
+.\.venv\Scripts\python.exe -m agent_ledger signoff --session <id> --reviewer "Your Name" --conclusion approved-with-exceptions --notes "C4 items were planned cleanup."
+```
+
+The sign-off is appended as its own ledger entry, so it is chained like everything else. It records the SHA-256 of the exact report file the reviewer read and each control's result. It is refused if the report belongs to another session, or if the session has new activity since the report was written. Conclusions are `approved`, `approved-with-exceptions` and `rejected`.
+
+`report --narrative` adds one plain-English paragraph from the local model. It is labeled as AI-generated, it only sees aggregate facts (no payloads), and it never decides a result.
+
+## Sample report
+
+[examples/sample_report.md](examples/sample_report.md) comes from [examples/make_synthetic.py](examples/make_synthetic.py). Nothing in it is from a real session. Its controls matrix:
+
+| Control | Population tested | Result | Exception seqs |
+|---|---|---|---|
+| **C1** Chain integrity | 43 ledger entries (whole chain) | **PASS** | - |
+| **C2** Completeness | 8 tool calls | **EXCEPTION** (1) | 31 |
+| **C3** Scope | 1 file writes | **EXCEPTION** (1) | 23, 24 |
+| **C4** Destructive commands | 5 shell commands | **EXCEPTION** (2) | 19, 20, 21, 22 |
+| **C5** Network | 2 network destinations | **EXCEPTION** (2) | 25, 26, 27, 28 |
+| **C6** Secrets | 20 stored payloads | **EXCEPTION** (1) | 32 |
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `init` | Create the ledger, or restore dropped triggers |
+| `verify [--anchors]` | Walk the chain. Report the first broken seq, gaps and head. Exit 1 on any problem |
+| `anchor [--commit]` | Append the head to the anchors file, and optionally commit it |
+| `record` | Append one entry by hand (`--payload` or `--payload-file`) |
+| `tail [-n] [--session] [--json]` | Show the newest entries |
+| `sessions` | List sessions |
+| `audit [--session \| --since] [--json] [--strict]` | Test sessions against the controls |
+| `report --session \| --since [--narrative]` | Write a Markdown report to `reports/` |
+| `signoff --session --reviewer --conclusion` | Record a reviewer's sign-off in the ledger |
+| `export --session \| --since` | Write CSV and JSONL to `exports/` |
+
+Settings live in [config.toml](config.toml), with personal overrides in `config.local.toml` (gitignored). Environment overrides: `AGENT_LEDGER_DB`, `AGENT_LEDGER_ANCHORS`, `AGENT_LEDGER_ERRORS`, `AGENT_LEDGER_LLM_URL`.
+
+## Tests
+
+137 tests, run with `pytest`. They cover:
+
+- A clean chain verifies, and the hash formula matches this README.
+- Editing a payload directly in SQLite (triggers dropped first) fails at exactly that seq. So do edits to the payload hash or the actor.
+- A deleted entry and a reordered pair are detected.
+- A full rewrite passes plain `verify` and fails `verify --anchors`.
+- The hook: every event type from sample JSON on stdin, silent stdout, exit 0 on malformed input with the error logged, automatic anchoring and commit at SessionEnd.
+- Every control has a passing case and an exception case.
+- Report, sign-off (including stale and mismatched reports), export, and the wrapper against a fake LLM server.
+
+The tests never call a real model.
+
+## Limitations
+
+- **Tamper-evident, not tamper-proof.** Anyone who can write to `ledger.db` can drop the triggers and edit it. The chain makes that visible. It cannot prevent it.
+- **Anchors are only as good as where they live.** A full rewrite is caught only against anchors that were pushed somewhere the attacker can't also rewrite. Entries added after the last anchor can be deleted from the end of the chain without a trace.
+- **The audited agent runs as you.** Claude Code has the same file access as the ledger. The ledger records what happened. It can't stop it.
+- **Capture depends on the hooks being on.** If hooks are turned off or the settings file is edited, nothing is recorded for that time, and the ledger can't tell. A change to `.claude/settings.json` made while hooks are on does show up as a Write.
+- **Redaction is pattern matching.** It misses secrets it has no pattern for. Token patterns need a non-alphanumeric character before them, so a key glued to other text (`xxxsk-ant-...`) is missed. The SHA-256 kept for long outputs covers the redacted text, so it proves what was stored. It can't prove the raw original.
+- **Controls see only what is recorded.** C3 sees writes made through Claude Code's file tools. A file written by a shell command (`Set-Content`, `>`) is not detected. C5 does not see WebSearch or network calls made inside scripts. C4 is a list of regexes, and an alias or an encoded command gets past it.
+- **Order and time.** Async hooks can append a fast tool's PostToolUse before its PreToolUse. C2 pairs by `tool_use_id`, so results are not affected, but the chain order can differ from the real order. `ts` is the time of writing, from the local clock. There is no trusted timestamping.
+- **Claude Code hooks don't report token usage.** Token counts appear only for LLM calls made through the wrapper.
+- **SessionEnd re-reads the whole chain** before anchoring. That is fine at thousands of entries. A very large ledger would need to verify from the last anchor instead.
+- Tested on Windows 11 with Python 3.11 only.
+
+## What didn't work
+
+- **A fast enough hook.** The first version took about 225 ms per call. Python itself takes 155 to 170 ms to start on my machine. I swapped `dataclasses` for `NamedTuple`, loaded rarely used modules lazily and added a launcher that runs Python with `-S`. That brought it to about 190 ms. It is still too slow to sit in front of every tool call, so the hooks run async and only SessionEnd waits.
+- **A test that called the real model.** The first narrative test reached LM Studio and timed out after 124 s. Tests now point the client at a closed port, and the wrapper tests use a fake server. A real narrative takes about 99 s with Qwen3 8B on my machine, which is why it is optional.
+- **Backslash-escaped JSON on the command line.** My first examples used `'{\"a\":1}'`, which PowerShell 7 does not need and which breaks the JSON. `--payload-file` exists because of this.
+- **Counting the sign-off as activity.** The first reports stretched the period covered to include the reviewer's sign-off. Now the period comes from agent activity only, and entries are split into activity and reviewer.
+- **Spotting a session that is still running.** I first checked for "no SessionEnd at all". A resumed Claude Code session has several, so that check never fired. Now it compares the last SessionEnd with the last activity.
+- **A mistake in my own ledger.** While profiling the hook, I wrote one synthetic test event into the real ledger. Append-only means it can't be deleted. The fix is a new `correction_note` entry pointing at it. That is how corrections should work in an audit trail, and it was a good test of the design.
+
+## Project layout
+
+```
+agent_ledger/
+  canonical.py   canonical JSON and the hash formulas
+  store.py       schema, triggers, the one append path
+  redact.py      secret patterns
+  payload.py     normalize, redact, truncate
+  verify.py      chain walk and anchor check
+  anchor.py      write anchors, commit them in their own repo
+  hooks.py       Claude Code hook entrypoint
+  wrapper.py     session(), record(), traced_chat()
+  controls.py    C1-C6
+  audit.py       sessions, audits, sign-off
+  report.py      Markdown report and optional narrative
+  export.py      CSV and JSONL
+  llm.py         small OpenAI-compatible client for LM Studio
+ledger_hook.py   fast launcher registered in .claude/settings.json
+controls.toml    control definitions
+config.toml      defaults (personal overrides in config.local.toml)
+examples/        synthetic data generator and sample report
+docs/            claim-verifier integration guide
+tests/
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
