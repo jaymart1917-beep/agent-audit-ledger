@@ -17,7 +17,8 @@ _NOT_REDACTED = r"(?!\[REDACTED)"
 # Key names whose values are secrets (used for "key = value" text and for dict keys).
 _SECRET_KEY = (
     r"[A-Za-z0-9_.\-]*(?:password|passwd|passphrase|secret|token(?!s)|api[_\-]?key|apikey"
-    r"|access[_\-]?key|private[_\-]?key|credential(?!s?[._]?helper))[A-Za-z0-9_.\-]*"
+    r"|access[_\-]?key|private[_\-]?key|credential(?!s?[._]?helper)"
+    r"|ntfy[A-Za-z0-9_\-]*?topic)[A-Za-z0-9_.\-]*"
 )
 SECRET_KEY_RE = re.compile(rf"^{_SECRET_KEY}$", re.IGNORECASE)
 
@@ -38,6 +39,13 @@ _PATTERNS: list[tuple[str, str, str]] = [
     ("jwt", r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
      "[REDACTED:jwt]"),
     ("bearer", rf"(?i)(\bBearer\s+){_NOT_REDACTED}[A-Za-z0-9._~+/\-]{{16,}}=*", r"\1[REDACTED:bearer]"),
+    # ntfy topics work like passwords: anyone who knows one can read and post.
+    # Matches ntfy.sh and any host whose name starts with "ntfy.", with or
+    # without a scheme; the first path segment is the topic.
+    ("ntfy_topic",
+     rf"(?i)((?<![A-Za-z0-9.\-])(?:https?://)?(?:ntfy\.sh|ntfy\.[A-Za-z0-9.\-]+\.[A-Za-z]{{2,}})(?::\d+)?/)"
+     rf"{_NOT_REDACTED}(?![{{$])[A-Za-z0-9_\-]{{1,64}}",
+     r"\1[REDACTED:ntfy_topic]"),
     ("url_credentials", rf"(?i)(\b[a-z][a-z0-9+.\-]*://[^\s/:@]+:){_NOT_REDACTED}[^\s/@]+(@)",
      r"\1[REDACTED:url_password]\2"),
     ("key_value",

@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import os
 import tomllib
-from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -22,11 +22,11 @@ DEFAULTS: dict = {
     "payload": {"max_field_chars": 4000, "preview_chars": 500},
     "redaction": {"redact_emails": True},
     "llm": {"base_url": "http://localhost:1234/v1", "model": "", "timeout": 120},
+    "anchor": {"on_session_end": False, "git_commit": True},
 }
 
 
-@dataclass
-class Config:
+class Config(NamedTuple):   # NamedTuple, not dataclass: dataclasses costs ~30 ms to import in the hook
     db_path: Path
     errors_log: Path
     anchors_path: Path
@@ -37,6 +37,8 @@ class Config:
     llm_base_url: str = "http://localhost:1234/v1"
     llm_model: str = ""
     llm_timeout: int = 120
+    anchor_on_session_end: bool = False
+    anchor_git_commit: bool = True
 
 
 def _merge(base: dict, over: dict) -> dict:
@@ -62,7 +64,8 @@ def load_config(root: Path | None = None) -> Config:
         if f.is_file():
             with f.open("rb") as fh:
                 data = _merge(data, tomllib.load(fh))
-    led, pay, red, llm = data["ledger"], data["payload"], data["redaction"], data["llm"]
+    led, pay, red, llm, anc = (data["ledger"], data["payload"], data["redaction"], data["llm"],
+                               data["anchor"])
     return Config(
         db_path=_resolve(os.environ.get("AGENT_LEDGER_DB") or led["db_path"], root),
         errors_log=_resolve(os.environ.get("AGENT_LEDGER_ERRORS") or led["errors_log"], root),
@@ -74,4 +77,6 @@ def load_config(root: Path | None = None) -> Config:
         llm_base_url=str(llm["base_url"]).rstrip("/"),
         llm_model=str(llm["model"]),
         llm_timeout=int(llm["timeout"]),
+        anchor_on_session_end=bool(anc["on_session_end"]),
+        anchor_git_commit=bool(anc["git_commit"]),
     )

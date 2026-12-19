@@ -33,6 +33,11 @@ SAMPLES = {
     "yaml_secret": "client_secret: " + "zz9" + "plural-z-alpha",
     "json_in_text": '{"api_key": "' + "k3y" + "-value-xyz" + '"}',
     "email": "contact " + "jane.doe" + "@" + "example.com" + " today",
+    "ntfy_url": "requests.post('https://" + "ntfy.sh/" + "my-secret-topic42', data=msg)",
+    "ntfy_bare": "curl -d hi " + "ntfy.sh/" + "my-secret-topic42",
+    "ntfy_selfhosted": "http://" + "ntfy.example.org:8080/" + "my-secret-topic42/json",
+    "ntfy_topic_var": 'NTFY_TOPIC = "' + "my-secret-topic42" + '"',
+    "ntfy_reply_var": "NTFY_REPLY_TOPIC='" + "my-secret-topic42" + "'",
 }
 
 
@@ -50,7 +55,7 @@ def test_secret_value_never_survives():
     for raw in SAMPLES.values():
         out, _ = redact_text(raw)
         for secret_piece in (A[:20], "hunter2isMyPass", "S3cretPa55", "efgh1234", "plural-z-alpha",
-                             "-value-xyz", "jane.doe"):
+                             "-value-xyz", "jane.doe", "my-secret-topic42"):
             assert secret_piece not in out
 
 
@@ -74,10 +79,20 @@ def test_dict_keys_redact_whole_value():
     "token: [REDACTED:secret]",
     "pip install pkg@1.2.3",
     "decorated with @property",
+    'url = f"https://ntfy.sh/{NTFY_TOPIC}"',
+    "notifications go through ntfy.sh",
+    "see https://notntfy.sh/topic and myntfy.example.com/x",
 ])
 def test_no_false_positives(text):
     assert find_secrets(text) == [], text
     assert redact_text(text)[0] == text
+
+
+def test_ntfy_keeps_host_and_path_shape():
+    out, kinds = redact_text(SAMPLES["ntfy_selfhosted"])
+    assert out == "http://ntfy.example.org:8080/[REDACTED:ntfy_topic]/json"
+    assert kinds == ["ntfy_topic"]
+    assert redact_obj({"ntfy_topic": "abc"}) == {"ntfy_topic": "[REDACTED:secret]"}
 
 
 def test_emails_can_be_kept():

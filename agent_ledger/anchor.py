@@ -8,7 +8,9 @@ is an outside witness: a rebuilt chain won't contain the anchored hashes.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import subprocess
 from pathlib import Path
 
 from .canonical import canonical_json, utc_now
@@ -45,3 +47,36 @@ def write_anchor(conn: sqlite3.Connection, anchors_path: Path) -> tuple[dict, bo
     with anchors_path.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(canonical_json(anchor) + "\n")
     return anchor, True
+
+
+def _git(repo: Path, *args: str, timeout: float = 5.0) -> subprocess.CompletedProcess:
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
+                          timeout=timeout, env=env, stdin=subprocess.DEVNULL, creationflags=flags)
+
+
+def commit_anchor(anchors_path: Path, anchor: dict, forbidden_repo: Path | None = None) -> str:
+    """`git commit` only the anchors file in the repo that contains it. Never pushes.
+
+    Refuses if that repo is `forbidden_repo` (this project's own public repo),
+    so real anchors can't be committed there by accident. Returns the commit id.
+    """
+    anchors_path = Path(anchors_path).resolve()
+    repo_dir = anchors_path.parent
+    top = _git(repo_dir, "rev-parse", "--show-toplevel")
+    if top.returncode != 0:
+        raise RuntimeError(f"{repo_dir} is not inside a git repository")
+    toplevel = Path(top.stdout.strip()).resolve()
+    if forbidden_repo is not None and toplevel == Path(forbidden_repo).resolve():
+        raise RuntimeError(f"refusing to auto-commit anchors into {toplevel} (this project's repo)")
+    rel = anchors_path.relative_to(toplevel).as_posix()
+    add = _git(toplevel, "add", "--", rel)
+    if add.returncode != 0:
+        raise RuntimeError(f"git add failed: {add.stderr.strip()}")
+    msg = f"anchor seq {anchor['seq']} {anchor['entry_hash'][:16]}"
+    # Only this path is committed, even if other changes are staged.
+    com = _git(toplevel, "commit", "-q", "-m", msg, "--", rel)
+    if com.returncode != 0:
+        raise RuntimeError(f"git commit failed: {(com.stderr or com.stdout).strip()}")
+    return _git(toplevel, "rev-parse", "--short", "HEAD").stdout.strip()

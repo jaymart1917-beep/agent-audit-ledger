@@ -86,7 +86,16 @@ def cmd_anchor(args) -> int:
     state = "Anchored" if written else "Already anchored"
     print(f"{state}: seq {anchor['seq']}  {anchor['entry_hash']}")
     print(f"File: {anchors_path}")
-    if written:
+    if written and args.commit:
+        from .anchor import commit_anchor
+        from .config import ROOT
+        try:
+            sha = commit_anchor(anchors_path, anchor, forbidden_repo=ROOT)
+        except (RuntimeError, OSError, ValueError) as e:
+            print(f"Commit failed: {e}")
+            return 1
+        print(f"Committed {sha} in {anchors_path.parent}. Push when convenient.")
+    elif written:
         print("Next: commit and push this file so git becomes the outside witness.")
     return 0
 
@@ -152,6 +161,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("anchor", help="append the current head to the anchors file")
     s.add_argument("--anchors-file", help="anchors file (default: config)")
+    s.add_argument("--commit", action="store_true",
+                   help="git commit the anchors file in its repo (never this repo; never pushes)")
     s.set_defaults(func=cmd_anchor)
 
     s = sub.add_parser(

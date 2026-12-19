@@ -6,9 +6,8 @@ that does not extend the chain head.
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, NamedTuple
 
 from .canonical import GENESIS, canonical_json, entry_hash, sha256_hex, utc_now
 from .config import Config, load_config
@@ -48,8 +47,7 @@ COLUMNS = ("seq", "ts", "session_id", "agent", "event_type", "actor",
            "payload_json", "payload_sha256", "prev_hash", "entry_hash")
 
 
-@dataclass(frozen=True)
-class Entry:
+class Entry(NamedTuple):
     seq: int
     ts: str
     session_id: str
@@ -66,7 +64,7 @@ class Entry:
         return cls(*row)
 
     def as_dict(self) -> dict:
-        return {c: getattr(self, c) for c in COLUMNS}
+        return dict(self._asdict())
 
 
 def connect(db_path: Path | str, busy_timeout_ms: int = 3000) -> sqlite3.Connection:

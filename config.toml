@@ -27,3 +27,11 @@ redact_emails = true
 base_url = "http://localhost:1234/v1"
 model = ""
 timeout = 120
+
+[anchor]
+# Anchor the head automatically when a Claude Code session ends (SessionEnd
+# hook), then `git commit` the anchors file in its own repo. Off by default so
+# a fresh clone never anchors into this public repo; turn it on in
+# config.local.toml together with anchors_path pointing at a private repo.
+on_session_end = false
+git_commit = true
