@@ -1,0 +1,29 @@
+# agent-audit-ledger defaults. Put personal overrides (for example the path to
+# your private anchors repo) in config.local.toml, which is gitignored and
+# merged on top of this file. Relative paths are resolved against this folder.
+# Environment overrides: AGENT_LEDGER_DB, AGENT_LEDGER_ANCHORS, AGENT_LEDGER_ERRORS.
+
+[ledger]
+db_path = "ledger.db"
+errors_log = "errors.log"
+# The public repo only ever carries anchors from synthetic demo data.
+# Point this at your private anchors repo in config.local.toml.
+anchors_path = "anchors/anchors.jsonl"
+# SQLite busy timeout (ms) while another process holds the write lock.
+busy_timeout_ms = 3000
+
+[payload]
+# Strings longer than this are stored as a preview plus the SHA-256 and length
+# of the full (redacted) text.
+max_field_chars = 4000
+preview_chars = 500
+
+[redaction]
+# Redact email addresses everywhere, not only in config files.
+redact_emails = true
+
+[llm]
+# Only used by `report --narrative` and the optional chat wrapper.
+base_url = "http://localhost:1234/v1"
+model = ""
+timeout = 120

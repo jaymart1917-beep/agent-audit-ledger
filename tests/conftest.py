@@ -1,0 +1,37 @@
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from agent_ledger.config import Config
+from agent_ledger.store import Ledger
+
+
+def make_cfg(tmp_path: Path) -> Config:
+    return Config(db_path=tmp_path / "ledger.db", errors_log=tmp_path / "errors.log",
+                  anchors_path=tmp_path / "anchors" / "anchors.jsonl")
+
+
+@pytest.fixture
+def cfg(tmp_path) -> Config:
+    return make_cfg(tmp_path)
+
+
+@pytest.fixture
+def ledger(cfg):
+    led = Ledger(cfg.db_path, cfg)
+    yield led
+    led.close()
+
+
+def fill(led: Ledger, n: int = 5, session: str = "s1") -> None:
+    for i in range(1, n + 1):
+        led.append(session, "test-agent", "tool_call", "claude", {"i": i, "cmd": f"echo {i}"})
+
+
+def bypass_triggers(conn: sqlite3.Connection) -> None:
+    """What an attacker with file access can do: drop the append-only triggers."""
+    for t in ("entries_no_update", "entries_no_delete", "entries_chain_insert"):
+        conn.execute(f"DROP TRIGGER IF EXISTS {t}")

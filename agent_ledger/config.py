@@ -1,0 +1,77 @@
+"""Configuration: config.toml, then config.local.toml, then environment overrides.
+
+Kept import-light on purpose: the Claude Code hook loads this on every event.
+"""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+DEFAULTS: dict = {
+    "ledger": {
+        "db_path": "ledger.db",
+        "errors_log": "errors.log",
+        "anchors_path": "anchors/anchors.jsonl",
+        "busy_timeout_ms": 3000,
+    },
+    "payload": {"max_field_chars": 4000, "preview_chars": 500},
+    "redaction": {"redact_emails": True},
+    "llm": {"base_url": "http://localhost:1234/v1", "model": "", "timeout": 120},
+}
+
+
+@dataclass
+class Config:
+    db_path: Path
+    errors_log: Path
+    anchors_path: Path
+    busy_timeout_ms: int = 3000
+    max_field_chars: int = 4000
+    preview_chars: int = 500
+    redact_emails: bool = True
+    llm_base_url: str = "http://localhost:1234/v1"
+    llm_model: str = ""
+    llm_timeout: int = 120
+
+
+def _merge(base: dict, over: dict) -> dict:
+    out = {k: dict(v) if isinstance(v, dict) else v for k, v in base.items()}
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k].update(v)
+        else:
+            out[k] = v
+    return out
+
+
+def _resolve(p: str | os.PathLike, root: Path) -> Path:
+    path = Path(os.path.expandvars(os.path.expanduser(str(p))))
+    return path if path.is_absolute() else root / path
+
+
+def load_config(root: Path | None = None) -> Config:
+    root = root or ROOT
+    data = DEFAULTS
+    for name in ("config.toml", "config.local.toml"):
+        f = root / name
+        if f.is_file():
+            with f.open("rb") as fh:
+                data = _merge(data, tomllib.load(fh))
+    led, pay, red, llm = data["ledger"], data["payload"], data["redaction"], data["llm"]
+    return Config(
+        db_path=_resolve(os.environ.get("AGENT_LEDGER_DB") or led["db_path"], root),
+        errors_log=_resolve(os.environ.get("AGENT_LEDGER_ERRORS") or led["errors_log"], root),
+        anchors_path=_resolve(os.environ.get("AGENT_LEDGER_ANCHORS") or led["anchors_path"], root),
+        busy_timeout_ms=int(led["busy_timeout_ms"]),
+        max_field_chars=int(pay["max_field_chars"]),
+        preview_chars=int(pay["preview_chars"]),
+        redact_emails=bool(red["redact_emails"]),
+        llm_base_url=str(llm["base_url"]).rstrip("/"),
+        llm_model=str(llm["model"]),
+        llm_timeout=int(llm["timeout"]),
+    )

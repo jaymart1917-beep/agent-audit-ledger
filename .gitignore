@@ -1,0 +1,25 @@
+# Ledger data: never committed (the real ledger holds your prompts and tool output)
+ledger.db
+ledger.db-wal
+ledger.db-shm
+*.db
+*.db-wal
+*.db-shm
+errors.log
+
+# Local config and scratch
+config.local.toml
+my-tests/
+reports/
+exports/
+.env
+.env.*
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+build/
+dist/

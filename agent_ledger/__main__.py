@@ -1,0 +1,193 @@
+"""CLI: python -m agent_ledger <command>
+
+Commands available so far: init, verify, anchor, record, tail.
+(audit, report, signoff and export arrive in phase 4.)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from .anchor import write_anchor
+from .config import load_config
+from .store import Ledger, ensure_schema, missing_triggers
+from .verify import verify_anchors, verify_chain
+
+
+def _ledger(args) -> Ledger:
+    return Ledger(args.db) if args.db else Ledger()
+
+
+def cmd_init(args) -> int:
+    with _ledger(args) as led:
+        restored = missing_triggers(led.conn)
+        ensure_schema(led.conn)
+        print(f"Ledger: {led.db_path}")
+        print(f"Entries: {led.count()}")
+        if restored and led.count():
+            print(f"Restored missing trigger(s): {', '.join(restored)}")
+    return 0
+
+
+def cmd_verify(args) -> int:
+    cfg = load_config()
+    anchors_path = Path(args.anchors_file) if args.anchors_file else cfg.anchors_path
+    with _ledger(args) as led:
+        r = verify_chain(led.conn)
+        a = verify_anchors(led.conn, anchors_path) if args.anchors else None
+    ok = r.ok and (a is None or a.ok)
+    if args.json:
+        out = {"ok": ok, "chain_ok": r.ok, "count": r.count, "head_seq": r.head_seq,
+               "head_hash": r.head_hash, "first_broken_seq": r.first_broken_seq,
+               "problems": [p.__dict__ for p in r.problems], "gaps": r.gaps,
+               "missing_triggers": r.missing_triggers}
+        if a is not None:
+            out["anchors"] = {"ok": a.ok, "checked": a.checked, "failures": a.failures,
+                              "message": a.message}
+        print(json.dumps(out, indent=2))
+        return 0 if ok else 1
+
+    print(f"Ledger:  {led.db_path}")
+    print(f"Chain:   {'OK' if r.ok else 'BROKEN'}")
+    print(f"Entries: {r.count}")
+    print(f"Head:    seq {r.head_seq}  {r.head_hash}")
+    if not r.ok:
+        print(f"First broken seq: {r.first_broken_seq}")
+        print("Problems:")
+        for p in r.problems:
+            print(f"  seq {p.seq}: {p.kind}: {p.detail}")
+    print("Gaps:    " + (", ".join(f"{s}" if s == e else f"{s}-{e}" for s, e in r.gaps) or "none"))
+    if r.missing_triggers:
+        print(f"WARNING: append-only trigger(s) missing: {', '.join(r.missing_triggers)} "
+              "(run `init` to restore; the chain check above does not depend on them)")
+    if a is not None:
+        print(f"Anchors: {'OK' if a.ok else 'FAILED'} - {a.message} ({anchors_path})")
+        for f in a.failures:
+            print(f"  {f}")
+    return 0 if ok else 1
+
+
+def cmd_anchor(args) -> int:
+    cfg = load_config()
+    anchors_path = Path(args.anchors_file) if args.anchors_file else cfg.anchors_path
+    with _ledger(args) as led:
+        r = verify_chain(led.conn)
+        if not r.ok:
+            print(f"Refusing to anchor: chain is broken at seq {r.first_broken_seq}. Run verify.")
+            return 1
+        try:
+            anchor, written = write_anchor(led.conn, anchors_path)
+        except ValueError as e:
+            print(str(e))
+            return 1
+    state = "Anchored" if written else "Already anchored"
+    print(f"{state}: seq {anchor['seq']}  {anchor['entry_hash']}")
+    print(f"File: {anchors_path}")
+    if written:
+        print("Next: commit and push this file so git becomes the outside witness.")
+    return 0
+
+
+def _read_payload(args):
+    """--payload JSON text, or --payload-file path ("-" = stdin). utf-8-sig
+    accepts the BOM that Windows PowerShell 5.1's Out-File adds."""
+    if args.payload_file:
+        if args.payload_file == "-":
+            return json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
+        return json.loads(Path(args.payload_file).read_text(encoding="utf-8-sig"))
+    return json.loads(args.payload) if args.payload else {}
+
+
+def cmd_record(args) -> int:
+    try:
+        payload = _read_payload(args)
+    except (ValueError, OSError) as e:
+        src = "--payload-file" if args.payload_file else "--payload"
+        print(f"{src}: could not read JSON: {e}")
+        return 2
+    with _ledger(args) as led:
+        e = led.append(args.session, args.agent, args.event, args.actor, payload)
+    print(f"seq {e.seq}  {e.entry_hash}")
+    return 0
+
+
+def _short(s: str, n: int) -> str:
+    s = s.replace("\n", " ")
+    return s if len(s) <= n else s[: n - 3] + "..."
+
+
+def cmd_tail(args) -> int:
+    with _ledger(args) as led:
+        rows = led.tail(args.n, args.session)
+    if args.json:
+        for e in rows:
+            d = e.as_dict()
+            d["payload"] = json.loads(d.pop("payload_json"))
+            print(json.dumps(d, ensure_ascii=False))
+        return 0
+    for e in rows:
+        print(f"{e.seq:>6}  {e.ts[:19]}  {_short(e.session_id, 12):<12}  {_short(e.agent, 14):<14}  "
+              f"{_short(e.event_type, 18):<18}  {_short(e.actor, 8):<8}  {_short(e.payload_json, args.width)}")
+    if not rows:
+        print("(no entries)")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="agent_ledger", description="Tamper-evident audit ledger for AI agents.")
+    p.add_argument("--db", help="ledger database (default: config / AGENT_LEDGER_DB)")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    s = sub.add_parser("init", help="create the ledger (or restore missing triggers)")
+    s.set_defaults(func=cmd_init)
+
+    s = sub.add_parser("verify", help="walk the hash chain; exit 1 on any problem")
+    s.add_argument("--anchors", action="store_true", help="also check every anchor is still in the chain")
+    s.add_argument("--anchors-file", help="anchors file (default: config)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_verify)
+
+    s = sub.add_parser("anchor", help="append the current head to the anchors file")
+    s.add_argument("--anchors-file", help="anchors file (default: config)")
+    s.set_defaults(func=cmd_anchor)
+
+    s = sub.add_parser(
+        "record", help="append one entry by hand (e.g. a reviewer note)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="PowerShell 7 examples:\n"
+               "  python -m agent_ledger record --session t1 --payload '{\"hello\":\"world\"}'\n"
+               "  python -m agent_ledger record --session t1 --payload-file note.json\n"
+               "  @{hello='world'} | ConvertTo-Json | python -m agent_ledger record --session t1 --payload-file -")
+    s.add_argument("--session", required=True)
+    s.add_argument("--agent", default="manual")
+    s.add_argument("--event", default="note")
+    s.add_argument("--actor", default="human")
+    src = s.add_mutually_exclusive_group()
+    src.add_argument("--payload", help="JSON object as text")
+    src.add_argument("--payload-file", help="file containing a JSON object, or - for stdin")
+    s.set_defaults(func=cmd_record)
+
+    s = sub.add_parser("tail", help="show the last entries")
+    s.add_argument("-n", type=int, default=20)
+    s.add_argument("--session")
+    s.add_argument("--width", type=int, default=80, help="payload preview width")
+    s.add_argument("--json", action="store_true", help="one JSON object per line")
+    s.set_defaults(func=cmd_tail)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
