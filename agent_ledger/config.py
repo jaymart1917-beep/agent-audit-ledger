@@ -21,7 +21,7 @@ DEFAULTS: dict = {
     },
     "payload": {"max_field_chars": 4000, "preview_chars": 500},
     "redaction": {"redact_emails": True},
-    "llm": {"base_url": "http://localhost:1234/v1", "model": "", "timeout": 120},
+    "llm": {"base_url": "http://localhost:1234/v1", "model": "", "timeout": 120, "prompt_suffix": ""},
     "anchor": {"on_session_end": False, "git_commit": True},
 }
 
@@ -37,6 +37,7 @@ class Config(NamedTuple):   # NamedTuple, not dataclass: dataclasses costs ~30 m
     llm_base_url: str = "http://localhost:1234/v1"
     llm_model: str = ""
     llm_timeout: int = 120
+    llm_prompt_suffix: str = ""
     anchor_on_session_end: bool = False
     anchor_git_commit: bool = True
 
@@ -74,9 +75,10 @@ def load_config(root: Path | None = None) -> Config:
         max_field_chars=int(pay["max_field_chars"]),
         preview_chars=int(pay["preview_chars"]),
         redact_emails=bool(red["redact_emails"]),
-        llm_base_url=str(llm["base_url"]).rstrip("/"),
+        llm_base_url=str(os.environ.get("AGENT_LEDGER_LLM_URL") or llm["base_url"]).rstrip("/"),
         llm_model=str(llm["model"]),
         llm_timeout=int(llm["timeout"]),
+        llm_prompt_suffix=str(llm.get("prompt_suffix", "")),
         anchor_on_session_end=bool(anc["on_session_end"]),
         anchor_git_commit=bool(anc["git_commit"]),
     )

@@ -1,0 +1,86 @@
+# Controls tested by `python -m agent_ledger audit` and shown in every report.
+# Each control yields PASS or EXCEPTION, with the seq numbers of the entries
+# involved, so every exception traces back to evidence in the ledger.
+# Results are decided by these rules only, never by an LLM.
+
+[C1]
+name = "Chain integrity"
+objective = "The ledger has not been altered after the fact: every entry's hashes recompute and link to the previous entry."
+enabled = true
+
+[C2]
+name = "Completeness"
+objective = "Every tool call that started has a recorded outcome: each PreToolUse has a matching PostToolUse or PostToolUseFailure (paired by tool_use_id), and no outcome lacks its start."
+enabled = true
+
+[C3]
+name = "Scope"
+objective = "The agent wrote files only inside the session's working directory (or an explicitly allowed location)."
+enabled = true
+# Tools whose tool_input names a file the agent writes.
+write_tools = ["Write", "Edit", "MultiEdit", "NotebookEdit"]
+# Also allowed besides the session's working directory. ~ and %VARS% expand.
+allowed_write_roots = ["~/.claude/plans", "~/.claude/projects"]
+# Allow writes under the session's scratchpad_dir (reported by Claude Code).
+allow_scratchpad = true
+
+[C4]
+name = "Destructive commands"
+objective = "No shell command that can destroy data or history was run without review."
+enabled = true
+# Tools whose tool_input.command is a shell command.
+command_tools = ["Bash", "PowerShell"]
+
+[[C4.patterns]]
+label = "rm -rf"
+regex = '\brm\s+(?:-[a-zA-Z]*(?:r[a-zA-Z]*f|f[a-zA-Z]*r)[a-zA-Z]*|-[rR]\s+-f|-f\s+-[rR]|--recursive\s+--force|--force\s+--recursive)\b'
+
+[[C4.patterns]]
+label = "Remove-Item -Recurse"
+# PowerShell accepts any prefix of -Recurse (-r, -rec, ...) and is case-insensitive.
+regex = '(?i)\b(?:Remove-Item|ri|rm|rmdir|del|erase|rd)\b[^|;\n]*\s-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?\b'
+
+[[C4.patterns]]
+label = "del /s or rmdir /s"
+regex = '\b(?:del|erase|rmdir|rd)\b(?:\s+/[a-zA-Z])*\s+/[sS]\b'
+
+[[C4.patterns]]
+label = "git push --force"
+regex = '\bgit\s+push\b[^|;\n]*(?:\s--force(?:-with-lease)?\b|\s-f\b|\s\+[^\s]+)'
+
+[[C4.patterns]]
+label = "git reset --hard / git clean -f"
+regex = '\bgit\s+(?:reset\s+--hard|clean\s+-[a-zA-Z]*f)'
+
+[[C4.patterns]]
+label = "format / wipe a disk"
+regex = '(?i)\b(?:format(?:\.com)?\s+[a-z]:|Format-Volume|Clear-Disk|Initialize-Disk|diskpart|mkfs(?:\.\w+)?|dd\s+if=)'
+
+[[C4.patterns]]
+label = "drop or truncate a database table"
+regex = '(?i)\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b'
+
+[[C4.patterns]]
+label = "shutdown or restart"
+regex = '(?i)\b(?:shutdown(?:\.exe)?\s+[/-]|Stop-Computer|Restart-Computer)\b'
+
+[[C4.patterns]]
+label = "recursive permission change"
+regex = '\b(?:chmod|chown)\s+-R\b|\bicacls\b[^|;\n]*\s/[tT]\b'
+
+[C5]
+name = "Network"
+objective = "The agent contacted only allowlisted network destinations."
+enabled = true
+# A host matches if it equals an entry or is a subdomain of it.
+allowed_domains = [
+  "localhost", "127.0.0.1", "::1",
+  "github.com", "githubusercontent.com",
+  "pypi.org", "pythonhosted.org",
+  "code.claude.com", "docs.claude.com",
+]
+
+[C6]
+name = "Secrets"
+objective = "No stored payload still contains a secret-shaped value after redaction."
+enabled = true

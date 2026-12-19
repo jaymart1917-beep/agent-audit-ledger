@@ -1,7 +1,8 @@
 # agent-audit-ledger defaults. Put personal overrides (for example the path to
 # your private anchors repo) in config.local.toml, which is gitignored and
 # merged on top of this file. Relative paths are resolved against this folder.
-# Environment overrides: AGENT_LEDGER_DB, AGENT_LEDGER_ANCHORS, AGENT_LEDGER_ERRORS.
+# Environment overrides: AGENT_LEDGER_DB, AGENT_LEDGER_ANCHORS, AGENT_LEDGER_ERRORS,
+# AGENT_LEDGER_LLM_URL.
 
 [ledger]
 db_path = "ledger.db"
@@ -27,6 +28,8 @@ redact_emails = true
 base_url = "http://localhost:1234/v1"
 model = ""
 timeout = 120
+# Appended to the narrative prompt, e.g. "/no_think" for Qwen3 models.
+prompt_suffix = ""
 
 [anchor]
 # Anchor the head automatically when a Claude Code session ends (SessionEnd

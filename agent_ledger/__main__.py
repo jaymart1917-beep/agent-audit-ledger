@@ -1,7 +1,6 @@
 """CLI: python -m agent_ledger <command>
 
-Commands available so far: init, verify, anchor, record, tail.
-(audit, report, signoff and export arrive in phase 4.)
+Commands: init, verify, anchor, record, tail, sessions, audit, report, signoff, export.
 """
 
 from __future__ import annotations
@@ -145,6 +144,158 @@ def cmd_tail(args) -> int:
     return 0
 
 
+# --- phase 4: sessions, audit, report, signoff, export ------------------------
+
+def _anchors_path(args) -> Path:
+    return Path(args.anchors_file) if getattr(args, "anchors_file", None) else load_config().anchors_path
+
+
+def _scope(led, args) -> tuple[list[str], str, str]:
+    """(session_ids, scope tag, title) from --session / --since (default: all sessions)."""
+    from .audit import parse_since, resolve_session, sessions_since
+    if getattr(args, "session", None):
+        sid = resolve_session(led, args.session)
+        return [sid], f"session:{sid}", f"Agent audit report: session {sid}"
+    if getattr(args, "since", None):
+        ts = parse_since(args.since)
+        return sessions_since(led, ts), f"since:{ts}", f"Agent audit report: sessions since {args.since}"
+    return [r[0] for r in led.sessions()], "all", "Agent audit report: all sessions"
+
+
+def cmd_sessions(args) -> int:
+    with _ledger(args) as led:
+        rows = led.sessions()
+    for sid, agent, n, first, last in rows:
+        print(f"{sid:<38} {agent:<16} {n:>6}  {first[:19]} .. {last[:19]}")
+    if not rows:
+        print("(no sessions)")
+    return 0
+
+
+def cmd_audit(args) -> int:
+    from .audit import any_exception, audit_sessions
+    from .controls import load_controls
+    cfg = load_controls(args.controls)
+    with _ledger(args) as led:
+        try:
+            ids, _scope_tag, _title = _scope(led, args)
+        except (LookupError, ValueError) as e:
+            print(e)
+            return 2
+        chain, audits = audit_sessions(led, ids, cfg)
+    if args.json:
+        print(json.dumps({"chain_ok": chain.ok, "head_seq": chain.head_seq, "head_hash": chain.head_hash,
+                          "sessions": [{"session_id": a.session.session_id, "agent": a.session.agent,
+                                        "entries": len(a.session.entries),
+                                        "controls": [r.as_dict() for r in a.results]} for a in audits]},
+                         indent=2, ensure_ascii=False))
+    else:
+        for a in audits:
+            ents = a.session.entries
+            print(f"Session {a.session.session_id}  agent {a.session.agent}  entries {len(ents)}  "
+                  f"{ents[0].ts[:19]} .. {ents[-1].ts[:19]}")
+            for r in a.results:
+                ex = (f"{len(r.exceptions)} exception(s): seq "
+                      + ", ".join(str(s) for s in sorted({s for f in r.exceptions for s in f.seqs}))[:120]
+                      if r.exceptions else "")
+                print(f"  {r.id} {r.name:<22} {r.result:<9}  {r.population:>5} {r.population_label:<28} {ex}")
+            print()
+        if not audits:
+            print("(no sessions in scope)")
+    return 1 if (args.strict and any_exception(audits)) else 0
+
+
+def cmd_report(args) -> int:
+    from .audit import audit_sessions
+    from .config import ROOT
+    from .controls import load_controls
+    from .report import build_report, generate_narrative, narrative_facts, safe_name
+    cfg = load_config()
+    controls = load_controls(args.controls)
+    anchors_path = _anchors_path(args)
+    with _ledger(args) as led:
+        if not (args.session or args.since):
+            print("report needs --session <id> or --since <date>")
+            return 2
+        try:
+            ids, scope, title = _scope(led, args)
+        except (LookupError, ValueError) as e:
+            print(e)
+            return 2
+        if not ids:
+            print("no sessions in scope")
+            return 1
+        chain, audits = audit_sessions(led, ids, controls)
+        anchor_check = verify_anchors(led.conn, anchors_path)
+    narrative = model = None
+    if args.narrative:
+        try:
+            narrative, model = generate_narrative(narrative_facts(audits, chain, controls), cfg)
+        except Exception as e:   # the report must not depend on the LLM
+            narrative, model = f"(Narrative unavailable: {e})", "none"
+    md = build_report(audits, chain, anchor_check, anchors_path, controls, scope, title, narrative, model or "")
+    out_dir = Path(args.out) if args.out else ROOT / "reports"
+    stem = safe_name(ids[0]) if args.session else "since-" + safe_name(args.since)
+    path = out_dir / f"{stem}.md"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path.write_text(md, encoding="utf-8", newline="\n")
+    n_ex = sum(a.exception_count for a in audits)
+    print(f"Report: {path}")
+    print(f"Sessions: {len(audits)}  Chain: {'OK' if chain.ok else 'BROKEN'}  "
+          f"Anchors: {'OK' if anchor_check.ok else 'not OK'}  Exceptions: {n_ex}")
+    return 0
+
+
+def cmd_signoff(args) -> int:
+    from .audit import audit_sessions, record_signoff, resolve_session
+    from .config import ROOT
+    from .controls import load_controls
+    from .report import safe_name
+    controls = load_controls(args.controls)
+    with _ledger(args) as led:
+        try:
+            sid = resolve_session(led, args.session)
+        except LookupError as e:
+            print(e)
+            return 2
+        _chain, (audit,) = audit_sessions(led, [sid], controls)
+        report_path = Path(args.report) if args.report else ROOT / "reports" / f"{safe_name(sid)}.md"
+        try:
+            entry, payload, warning = record_signoff(led, audit, args.reviewer, args.conclusion,
+                                                     args.notes or "", report_path, force=args.force)
+        except (ValueError, FileNotFoundError) as e:
+            print(f"Sign-off not recorded: {e}")
+            return 1
+    print(f"Sign-off recorded: seq {entry.seq}  {entry.entry_hash}")
+    print(f"  {payload['conclusion_label']} by {payload['reviewer']}; report {report_path.name} "
+          f"sha256 {payload['report_sha256'][:16]}")
+    if warning:
+        print(f"  {warning}")
+    print("Regenerate the report to show the recorded sign-off.")
+    return 0
+
+
+def cmd_export(args) -> int:
+    from .config import ROOT
+    from .export import export_entries
+    from .report import safe_name
+    with _ledger(args) as led:
+        try:
+            ids, _scope_tag, _ = _scope(led, args)
+        except (LookupError, ValueError) as e:
+            print(e)
+            return 2
+        if not (args.session or args.since):
+            print("export needs --session <id> or --since <date>")
+            return 2
+        entries = [e for sid in ids for e in led.entries(sid)]
+    entries.sort(key=lambda e: e.seq)
+    stem = safe_name(ids[0]) if args.session else "since-" + safe_name(args.since)
+    csv_path, jsonl_path = export_entries(entries, Path(args.out) if args.out else ROOT / "exports", stem)
+    print(f"Exported {len(entries)} entries:\n  {csv_path}\n  {jsonl_path}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="agent_ledger", description="Tamper-evident audit ledger for AI agents.")
     p.add_argument("--db", help="ledger database (default: config / AGENT_LEDGER_DB)")
@@ -187,6 +338,44 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--width", type=int, default=80, help="payload preview width")
     s.add_argument("--json", action="store_true", help="one JSON object per line")
     s.set_defaults(func=cmd_tail)
+
+    s = sub.add_parser("sessions", help="list sessions in the ledger")
+    s.set_defaults(func=cmd_sessions)
+
+    def scope_args(sp, session_required=False):
+        g = sp.add_mutually_exclusive_group(required=session_required)
+        g.add_argument("--session", help="session id (or a unique prefix)")
+        if not session_required:
+            g.add_argument("--since", help="every session with activity on/after this UTC date (YYYY-MM-DD) or ISO time")
+        sp.add_argument("--controls", help="controls file (default: controls.toml)")
+
+    s = sub.add_parser("audit", help="test sessions against controls.toml (default: all sessions)")
+    scope_args(s)
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--strict", action="store_true", help="exit 1 if any control has an exception")
+    s.set_defaults(func=cmd_audit)
+
+    s = sub.add_parser("report", help="write a Markdown audit report to reports/")
+    scope_args(s)
+    s.add_argument("--anchors-file", help="anchors file (default: config)")
+    s.add_argument("--narrative", action="store_true",
+                   help="add a labeled AI-generated summary from the local LLM (never used for results)")
+    s.add_argument("--out", help="output folder (default: reports/)")
+    s.set_defaults(func=cmd_report)
+
+    s = sub.add_parser("signoff", help="record a reviewer's sign-off as a ledger entry")
+    scope_args(s, session_required=True)
+    s.add_argument("--reviewer", required=True)
+    s.add_argument("--conclusion", required=True, choices=["approved", "approved-with-exceptions", "rejected"])
+    s.add_argument("--notes", default="")
+    s.add_argument("--report", help="report file the reviewer read (default: reports/<session>.md)")
+    s.add_argument("--force", action="store_true", help="sign even if the report is older than the session's activity")
+    s.set_defaults(func=cmd_signoff)
+
+    s = sub.add_parser("export", help="write a session's entries as CSV and JSONL to exports/")
+    scope_args(s)
+    s.add_argument("--out", help="output folder (default: exports/)")
+    s.set_defaults(func=cmd_export)
     return p
 
 
