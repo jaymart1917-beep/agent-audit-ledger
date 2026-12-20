@@ -163,6 +163,11 @@ def home_state(st: Status, now: datetime | None = None) -> dict:
                  message="A fingerprint saved earlier no longer matches the log, so it was changed or "
                          "rebuilt after that anchor was saved. See Details.",
                  action=dict(id="verify", label="Check again"))
+    elif not st.timestamps_ok:
+        s = dict(level="red", title="A trusted timestamp doesn't check out",
+                 message="A timestamp kept with your anchors no longer matches the log, or its signature "
+                         "doesn't check out. The log or the timestamp was changed after it was made. See Details.",
+                 action=dict(id="verify", label="Check again"))
     elif st.missing_triggers:
         s = dict(level="amber", title="Write protection is off",
                  message="The log still checks out, but the guard that stops entries being edited was "
@@ -202,18 +207,52 @@ def home_state(st: Status, now: datetime | None = None) -> dict:
                  message="Your log checks out, but the anchors folder has no GitHub copy set up, so "
                          "they only exist on this machine.",
                  action=dict(id="settings", label="Open Settings"))
+    elif st.timestamps_enabled and st.timestamp_count == 0:
+        s = dict(level="amber", title="No trusted timestamp yet",
+                 message="Your log checks out and is backed up. A trusted timestamp adds proof from an outside "
+                         "authority of when the log looked like this, which a rewrite can't fake. Back up now "
+                         "gets one.",
+                 action=BACKUP)
     else:
         backed = ("GitHub has its latest anchor (checked just now)." if st.push.remote_checked
                   else "its latest anchor was pushed to GitHub.")
         extra = (f" {plural(behind, 'newer entry', 'newer entries')} will be covered by the next anchor."
                  if behind else "")
+        ts = st.last_timestamp
+        stamped = (f" {tsa_name(ts)} has timestamped it." if ts and ts.get("seq") == st.last_anchor_seq else "")
         s = dict(level="green", title="Everything checks out",
-                 message=f"Nothing in the log has changed since it was written, and {backed}{extra}",
+                 message=f"Nothing in the log has changed since it was written, and {backed}{stamped}{extra}",
                  action=dict(id="verify", label="Check again"))
         if behind:
             s["secondary"] = BACKUP
     s["details"] = status_details(st, behind)
     return s
+
+
+TSA_NAMES = {"timestamp.digicert.com": "DigiCert", "timestamp.sectigo.com": "Sectigo",
+             "freetsa.org": "FreeTSA", "ts.ssl.com": "SSL.com"}
+
+
+def tsa_name(rec: dict | None) -> str:
+    if not rec:
+        return ""
+    from urllib.parse import urlparse
+    h = urlparse(str(rec.get("tsa_url", ""))).hostname or ""
+    return TSA_NAMES.get(h) or rec.get("tsa") or h or "A timestamp authority"
+
+
+def timestamp_line(st: Status) -> str:
+    if not st.timestamps_ok:
+        return "FAILED: " + st.timestamps_message
+    ts = st.last_timestamp
+    if not ts:
+        return ("none yet. Back up now gets one" if st.timestamps_enabled
+                else "turned off in config ([timestamp] enabled = false)")
+    line = (f"#{ts['seq']}, {friendly_when(ts.get('gen_time'))}, signed by {tsa_name(ts)}"
+            + (f" ({ts['trust_words']})" if ts.get("trust_words") else ""))
+    if st.last_anchor_seq is not None and ts["seq"] < st.last_anchor_seq:
+        line += ". Newer anchors aren't timestamped yet"
+    return line
 
 
 def status_details(st: Status, behind: int) -> list[dict]:
@@ -229,10 +268,12 @@ def status_details(st: Status, behind: int) -> list[dict]:
         ("GitHub copy", (st.push.message or st.push.state)
          + (" (checked with GitHub just now)" if st.push.remote_checked
             else " (as this PC last saw it; Check again asks GitHub)")),
+        ("Trusted timestamp", timestamp_line(st)),
         ("Ledger file", str(st.db_path)),
         ("Anchors file", str(st.anchors_path)),
     ]
     rows += [("Problem", p) for p in st.problems[:5]] + [("Anchor problem", f) for f in st.anchor_failures[:5]]
+    rows += [("Timestamp problem", f) for f in st.timestamp_failures[:5]]
     if st.missing_triggers:
         rows.append(("Write protection missing", ", ".join(st.missing_triggers)))
     return [dict(label=k, value=v) for k, v in rows]
@@ -561,6 +602,15 @@ def session_timeline(audit, now: datetime | None = None) -> list[dict]:
 
 def backup_summary(r) -> dict:
     """kind (success/info/error), title, text, and whether Settings is the next step."""
+    out = _backup_summary(r)
+    if getattr(r, "timestamp", None):
+        out["text"] += f" {tsa_name(r.timestamp)} timestamped it."
+    elif getattr(r, "timestamp_error", ""):
+        out["text"] += " No timestamp authority answered, so it has no trusted timestamp yet. The next Back up now tries again."
+    return out
+
+
+def _backup_summary(r) -> dict:
     saved = (f"An anchor for entry #{r.anchor_seq} was saved on this PC" if r.anchored
              else "The anchors were committed on this PC" if r.committed else "")
     if r.reason == "push-failed":

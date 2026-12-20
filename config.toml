@@ -38,3 +38,12 @@ prompt_suffix = ""
 # config.local.toml together with anchors_path pointing at a private repo.
 on_session_end = false
 git_commit = true
+
+[timestamp]
+# RFC 3161 trusted timestamps. Back up now (and `python -m agent_ledger timestamp`)
+# sends the newest anchored entry hash, 32 bytes and a random nonce, nothing else,
+# to these timestamp authorities in turn and keeps the first signed reply in
+# timestamps/ next to the anchors file. The Claude Code hook never does this.
+enabled = true
+urls = ["http://timestamp.digicert.com", "http://timestamp.sectigo.com"]
+timeout = 15

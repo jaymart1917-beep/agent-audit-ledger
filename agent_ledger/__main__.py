@@ -37,7 +37,12 @@ def cmd_verify(args) -> int:
     with _ledger(args) as led:
         r = verify_chain(led.conn)
         a = verify_anchors(led.conn, anchors_path) if args.anchors else None
-    ok = r.ok and (a is None or a.ok)
+        if args.anchors:
+            from .timestamp import verify_timestamps
+            t = verify_timestamps(led.conn, anchors_path)
+        else:
+            t = None
+    ok = r.ok and (a is None or a.ok) and (t is None or t.ok)
     if args.json:
         out = {"ok": ok, "chain_ok": r.ok, "count": r.count, "head_seq": r.head_seq,
                "head_hash": r.head_hash, "first_broken_seq": r.first_broken_seq,
@@ -46,6 +51,9 @@ def cmd_verify(args) -> int:
         if a is not None:
             out["anchors"] = {"ok": a.ok, "checked": a.checked, "failures": a.failures,
                               "message": a.message}
+        if t is not None:
+            out["timestamps"] = {"ok": t.ok, "checked": t.count, "failures": t.failures,
+                                 "message": t.message, "latest": t.latest}
         print(json.dumps(out, indent=2))
         return 0 if ok else 1
 
@@ -66,7 +74,38 @@ def cmd_verify(args) -> int:
         print(f"Anchors: {'OK' if a.ok else 'FAILED'} - {a.message} ({anchors_path})")
         for f in a.failures:
             print(f"  {f}")
+    if t is not None:
+        print(f"Timestamps: {'OK' if t.ok else 'FAILED'} - {t.message}")
+        for f in t.failures:
+            print(f"  {f}")
     return 0 if ok else 1
+
+
+def cmd_timestamp(args) -> int:
+    """Get an RFC 3161 timestamp for the newest anchor and keep it next to the anchors file."""
+    from .anchor import last_anchor
+    from .timestamp import last_timestamp, timestamp_anchor
+    cfg = load_config()
+    anchors_path = Path(args.anchors_file) if args.anchors_file else cfg.anchors_path
+    last = last_anchor(anchors_path)
+    if not last:
+        print("No anchors yet. Run `anchor` first.")
+        return 1
+    done = last_timestamp(anchors_path)
+    if done and done.get("seq") == last["seq"] and not args.again:
+        print(f"Already timestamped: seq {done['seq']} at {done['gen_time']} by {done['tsa']}")
+        return 0
+    urls = args.url or list(cfg.timestamp_urls)
+    try:
+        rec = timestamp_anchor(anchors_path, last, urls, cfg.timestamp_timeout)
+    except RuntimeError as e:
+        print(f"Timestamp failed: {e}")
+        return 1
+    print(f"Timestamped: seq {rec['seq']}  {rec['entry_hash']}")
+    print(f"Time:  {rec['gen_time']} (from {rec['tsa']}, {rec['tsa_url']})")
+    print(f"Token: {anchors_path.resolve().parent / 'timestamps' / rec['file']}")
+    print("Next: commit the timestamps folder with the anchors file, then push. Back up now in the app does all three.")
+    return 0
 
 
 def cmd_anchor(args) -> int:
@@ -296,6 +335,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--commit", action="store_true",
                    help="git commit the anchors file in its repo (never this repo; never pushes)")
     s.set_defaults(func=cmd_anchor)
+
+    s = sub.add_parser("timestamp", help="get an RFC 3161 trusted timestamp for the newest anchor")
+    s.add_argument("--anchors-file", help="anchors file (default: config)")
+    s.add_argument("--url", action="append", help="timestamp authority URL (repeatable; default: config)")
+    s.add_argument("--again", action="store_true", help="timestamp it even if it already has one")
+    s.set_defaults(func=cmd_timestamp)
 
     s = sub.add_parser(
         "record", help="append one entry by hand (e.g. a reviewer note)",

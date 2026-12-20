@@ -56,8 +56,10 @@ def _git(repo: Path, *args: str, timeout: float = 5.0) -> subprocess.CompletedPr
                           timeout=timeout, env=env, stdin=subprocess.DEVNULL, creationflags=flags)
 
 
-def commit_anchor(anchors_path: Path, anchor: dict, forbidden_repo: Path | None = None) -> str:
-    """`git commit` only the anchors file in the repo that contains it. Never pushes.
+def commit_anchor(anchors_path: Path, anchor: dict, forbidden_repo: Path | None = None,
+                  extra: tuple = (), note: str = "") -> str:
+    """`git commit` only the anchors file (plus `extra` paths, such as the timestamps
+    folder) in the repo that contains it. Never pushes.
 
     Refuses if that repo is `forbidden_repo` (this project's own public repo),
     so real anchors can't be committed there by accident. Returns the commit id.
@@ -70,13 +72,14 @@ def commit_anchor(anchors_path: Path, anchor: dict, forbidden_repo: Path | None 
     toplevel = Path(top.stdout.strip()).resolve()
     if forbidden_repo is not None and toplevel == Path(forbidden_repo).resolve():
         raise RuntimeError(f"refusing to auto-commit anchors into {toplevel} (this project's repo)")
-    rel = anchors_path.relative_to(toplevel).as_posix()
-    add = _git(toplevel, "add", "--", rel)
+    rels = [anchors_path.relative_to(toplevel).as_posix()]
+    rels += [Path(x).resolve().relative_to(toplevel).as_posix() for x in extra if Path(x).exists()]
+    add = _git(toplevel, "add", "--", *rels)
     if add.returncode != 0:
         raise RuntimeError(f"git add failed: {add.stderr.strip()}")
-    msg = f"anchor seq {anchor['seq']} {anchor['entry_hash'][:16]}"
-    # Only this path is committed, even if other changes are staged.
-    com = _git(toplevel, "commit", "-q", "-m", msg, "--", rel)
+    msg = f"anchor seq {anchor['seq']} {anchor['entry_hash'][:16]}" + (f" ({note})" if note else "")
+    # Only these paths are committed, even if other changes are staged.
+    com = _git(toplevel, "commit", "-q", "-m", msg, "--", *rels)
     if com.returncode != 0:
         raise RuntimeError(f"git commit failed: {(com.stderr or com.stdout).strip()}")
     return _git(toplevel, "rev-parse", "--short", "HEAD").stdout.strip()

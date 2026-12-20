@@ -66,6 +66,18 @@ def _anchor_status(anchor_check: AnchorCheck | None, anchors_path: Path, last_se
     return f"OK: {anchor_check.checked} anchor(s) verified; {cover}"
 
 
+def _timestamp_status(t, last_seq: int) -> str:
+    """RFC 3161 timestamps kept with the anchors (see timestamp.py)."""
+    if not t.ok:
+        return f"FAILED: {t.message}" + ("; " + "; ".join(t.failures[:3]) if t.failures else "")
+    if not t.latest:
+        return "none yet"
+    cover = ("covers this activity" if int(t.latest["seq"]) >= last_seq
+             else f"activity after seq {t.latest['seq']} is not timestamped yet")
+    return (f"OK: latest at seq {t.latest['seq']} ({cover}), {t.latest['gen_time']} from "
+            f"{t.latest_check.tsa}; {t.latest_check.trust_words}")
+
+
 def _activity(audits: list[SessionAudit], cfg: dict) -> list[str]:
     lines = ["## Activity summary", ""]
     by_type = Counter(e.event_type for a in audits for e in a.session.activity)
@@ -240,7 +252,7 @@ def _signoff(audits: list[SessionAudit]) -> list[str]:
 
 def build_report(audits: list[SessionAudit], chain: VerifyResult, anchor_check: AnchorCheck | None,
                  anchors_path: Path, controls_cfg: dict, scope: str, title: str,
-                 narrative: str | None = None, narrative_model: str = "") -> str:
+                 narrative: str | None = None, narrative_model: str = "", timestamp_check=None) -> str:
     last_seq = max((a.last_activity_seq for a in audits), default=0)
     entry_count = sum(len(a.session.entries) for a in audits)
     activity_count = sum(len(a.session.activity) for a in audits)
@@ -264,6 +276,8 @@ def build_report(audits: list[SessionAudit], chain: VerifyResult, anchor_check: 
         ["Ledger head at report time", f"seq {chain.head_seq}, {code(chain.head_hash)}"],
         ["Chain status (C1)", chain_status],
         ["Anchor status", text(_anchor_status(anchor_check, anchors_path, last_seq))],
+        *([["Trusted timestamp (RFC 3161)", text(_timestamp_status(timestamp_check, last_seq))]]
+          if timestamp_check is not None else []),
         ["Controls file", f"{code(Path(controls_cfg['_path']).name)} sha256 {code(controls_sha[:16])}"],
         ["Generated", f"{utc_now()} by agent-audit-ledger {__version__}"],
     ]

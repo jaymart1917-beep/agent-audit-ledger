@@ -14,6 +14,20 @@ def make_cfg(tmp_path: Path) -> Config:
                   anchors_path=tmp_path / "anchors" / "anchors.jsonl")
 
 
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    """Tests never reach a real timestamp authority or any other outside host: only localhost."""
+    import urllib.request
+    real = urllib.request.urlopen
+
+    def guard(req, *a, **kw):
+        url = getattr(req, "full_url", None) or str(req)
+        if url.startswith(("http://127.0.0.1", "http://localhost")):
+            return real(req, *a, **kw)
+        raise OSError(f"tests don't use the network ({url})")
+    monkeypatch.setattr(urllib.request, "urlopen", guard)
+
+
 @pytest.fixture
 def cfg(tmp_path) -> Config:
     return make_cfg(tmp_path)

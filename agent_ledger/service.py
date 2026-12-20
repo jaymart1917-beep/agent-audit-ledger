@@ -15,6 +15,7 @@ from pathlib import Path
 from .anchor import _git, last_anchor
 from .config import ROOT, Config, load_config
 from .store import Ledger
+from .timestamp import verify_timestamps
 from .verify import verify_anchors, verify_chain
 
 REPORTS_DIR = ROOT / "reports"
@@ -55,10 +56,16 @@ class Status:
     last_anchor_at: str | None
     push: PushStatus = field(default_factory=lambda: PushStatus("error"))
     unanchored_since: str | None = None   # ts of the oldest entry no anchor covers yet
+    timestamps_ok: bool = True
+    timestamps_message: str = ""
+    timestamp_failures: list = field(default_factory=list)
+    timestamp_count: int = 0
+    last_timestamp: dict | None = None    # its index line, plus "trust_words"
+    timestamps_enabled: bool = True
 
     @property
     def ok(self) -> bool:
-        return self.chain_ok and self.anchors_ok
+        return self.chain_ok and self.anchors_ok and self.timestamps_ok
 
 
 def anchors_repo(anchors_path: Path) -> Path:
@@ -130,6 +137,7 @@ def get_status(db: Path | str | None = None, cfg: Config | None = None,
     with _open(db, cfg) as led:
         r = verify_chain(led.conn)
         a = verify_anchors(led.conn, anchors_path)
+        t = verify_timestamps(led.conn, anchors_path)
         db_path = led.db_path
         first_open = int(last.get("seq") or 0) + 1 if last else 1
         row = led.conn.execute("SELECT ts FROM entries WHERE seq >= ? ORDER BY seq LIMIT 1",
@@ -143,7 +151,10 @@ def get_status(db: Path | str | None = None, cfg: Config | None = None,
         last_anchor_seq=last.get("seq") if last else None,
         last_anchor_at=last.get("anchored_at") if last else None,
         push=push_status(anchors_repo(anchors_path)),
-        unanchored_since=row[0] if row else None)
+        unanchored_since=row[0] if row else None,
+        timestamps_ok=t.ok, timestamps_message=t.message, timestamp_failures=list(t.failures),
+        timestamp_count=t.count, timestamps_enabled=cfg.timestamp_enabled,
+        last_timestamp=dict(t.latest, trust_words=t.latest_check.trust_words) if t.latest else None)
 
 
 # --- pushing anchors ---------------------------------------------------------
@@ -224,13 +235,15 @@ def write_report(led: Ledger, ids: list[str], scope: str, title: str, path: Path
     from .report import build_report, generate_narrative, narrative_facts
     chain, audits = audit_sessions(led, ids, controls)
     anchor_check = verify_anchors(led.conn, anchors_path)
+    ts_check = verify_timestamps(led.conn, anchors_path)
     text = model = None
     if narrative:
         try:
             text, model = generate_narrative(narrative_facts(audits, chain, controls), cfg)
         except Exception as e:   # the report must not depend on the LLM
             text, model = f"(Narrative unavailable: {e})", "none"
-    md = build_report(audits, chain, anchor_check, anchors_path, controls, scope, title, text, model or "")
+    md = build_report(audits, chain, anchor_check, anchors_path, controls, scope, title, text, model or "",
+                      timestamp_check=ts_check)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(md, encoding="utf-8", newline="\n")
@@ -493,15 +506,34 @@ class BackupResult:
     pushed: bool
     push_output: str
     status: PushStatus            # the anchors repo after all of this
-    reason: str = ""
-    pushed_count: int = 0         # anchors commits the push sent              # why there was no push: not-a-repo, no-upstream, behind, diverged,
+    reason: str = ""              # why there was no push: not-a-repo, no-upstream, behind, diverged,
                                   # nothing-to-push, error; or push-failed
+    pushed_count: int = 0         # anchors commits the push sent
+    timestamp: dict | None = None # a timestamp made this time (its index line)
+    timestamp_error: str = ""     # why one couldn't be made, if it was tried
 
 
 def _anchors_dirty(anchors_path: Path) -> bool:
     p = Path(anchors_path).resolve()
-    r = _git(p.parent, "status", "--porcelain", "--", p.name)
+    r = _git(p.parent, "status", "--porcelain", "--untracked-files=all", "--", p.name, "timestamps")
     return r.returncode == 0 and bool(r.stdout.strip())
+
+
+def timestamp_latest(cfg: Config | None = None) -> tuple[dict | None, str]:
+    """Timestamp the newest anchor if it has no timestamp yet. Returns (new index line or None, error)."""
+    from .timestamp import last_timestamp, timestamp_anchor
+    cfg = cfg or load_config()
+    last = last_anchor(cfg.anchors_path)
+    if not last or not cfg.timestamp_enabled or not cfg.timestamp_urls:
+        return None, ""
+    done_ = last_timestamp(cfg.anchors_path)
+    if done_ and done_.get("seq") == last.get("seq") and done_.get("entry_hash") == last.get("entry_hash"):
+        return None, ""
+    refuse_public_anchors(cfg.anchors_path)
+    try:
+        return timestamp_anchor(cfg.anchors_path, last, cfg.timestamp_urls, cfg.timestamp_timeout), ""
+    except (RuntimeError, OSError) as e:
+        return None, str(e)
 
 
 def back_up_now(db: Path | str | None = None, cfg: Config | None = None, timeout: float = 90.0) -> BackupResult:
@@ -512,17 +544,20 @@ def back_up_now(db: Path | str | None = None, cfg: Config | None = None, timeout
     cfg = cfg or load_config()
     repo = anchors_repo(cfg.anchors_path)
     is_repo = push_status(repo).state != "not-a-repo"
+    from .timestamp import host, ts_dir
     a = anchor_now(db, cfg, commit=False)
+    ts_rec, ts_err = timestamp_latest(cfg)
     committed = False
     if is_repo and cfg.anchor_git_commit and _anchors_dirty(cfg.anchors_path):
         last = last_anchor(cfg.anchors_path) or {"seq": a["seq"], "entry_hash": ""}
-        commit_anchor(cfg.anchors_path, last, forbidden_repo=ROOT)
+        commit_anchor(cfg.anchors_path, last, forbidden_repo=ROOT, extra=(ts_dir(cfg.anchors_path),),
+                      note=f"timestamped by {host(ts_rec['tsa_url'])}" if ts_rec else "")
         committed = True
     st = push_status(repo)
 
     def done(reason: str, tried=False, ok=False, out="", status=st) -> BackupResult:
         return BackupResult(a["written"], a["seq"], committed, tried, ok, out, status, reason,
-                            st.ahead if ok else 0)
+                            st.ahead if ok else 0, ts_rec, ts_err)
     if st.state in ("not-a-repo", "no-upstream", "error", "behind", "diverged"):
         return done(st.state)
     if st.state == "up-to-date":

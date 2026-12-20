@@ -23,6 +23,8 @@ DEFAULTS: dict = {
     "redaction": {"redact_emails": True},
     "llm": {"base_url": "http://localhost:1234/v1", "model": "", "timeout": 120, "prompt_suffix": ""},
     "anchor": {"on_session_end": False, "git_commit": True},
+    "timestamp": {"enabled": True, "timeout": 15,
+                  "urls": ["http://timestamp.digicert.com", "http://timestamp.sectigo.com"]},
 }
 
 
@@ -40,6 +42,9 @@ class Config(NamedTuple):   # NamedTuple, not dataclass: dataclasses costs ~30 m
     llm_prompt_suffix: str = ""
     anchor_on_session_end: bool = False
     anchor_git_commit: bool = True
+    timestamp_enabled: bool = True
+    timestamp_urls: tuple = ("http://timestamp.digicert.com", "http://timestamp.sectigo.com")
+    timestamp_timeout: float = 15.0
 
 
 def _merge(base: dict, over: dict) -> dict:
@@ -81,4 +86,7 @@ def load_config(root: Path | None = None) -> Config:
         llm_prompt_suffix=str(llm.get("prompt_suffix", "")),
         anchor_on_session_end=bool(anc["on_session_end"]),
         anchor_git_commit=bool(anc["git_commit"]),
+        timestamp_enabled=bool(data["timestamp"]["enabled"]),
+        timestamp_urls=tuple(str(u) for u in data["timestamp"]["urls"]),
+        timestamp_timeout=float(data["timestamp"]["timeout"]),
     )

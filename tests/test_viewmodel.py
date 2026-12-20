@@ -22,7 +22,10 @@ def status(**kw) -> Status:
     base = dict(db_path=Path("l.db"), anchors_path=Path("a.jsonl"), count=10, head_seq=10, head_hash="ab" * 32,
                 chain_ok=True, first_broken_seq=None, problems=[], missing_triggers=[], anchors_ok=True,
                 anchors_message="1 anchor(s) checked", anchor_failures=[], last_anchor_seq=10,
-                last_anchor_at="2026-12-19T10:00:00Z", push=PushStatus("up-to-date", message="up to date"))
+                last_anchor_at="2026-12-19T10:00:00Z", push=PushStatus("up-to-date", message="up to date"),
+                timestamp_count=1, last_timestamp=dict(seq=10, gen_time="2026-12-19T10:00:05Z",
+                                                       tsa_url="http://timestamp.digicert.com", tsa="DigiCert x",
+                                                       trust_words="its certificate chains to R, a root Windows trusts"))
     base.update(kw)
     return Status(**base)
 
@@ -395,3 +398,36 @@ def test_backup_summary():
     s = vm.backup_summary(result(anchored=True, push_tried=True, reason="push-failed"))
     assert s["kind"] == "error" and s["text"].startswith("An anchor for entry #40 was saved on this PC.")
     assert "would fail" in vm.backup_summary(result(reason="diverged"))["text"]
+
+
+# --- trusted timestamps -------------------------------------------------------------------------
+
+def test_timestamp_states_and_details():
+    green = vm.home_state(status(), now=NOW)
+    assert green["level"] == "green" and "DigiCert has timestamped it." in green["message"]
+    row = {r["label"]: r["value"] for r in green["details"]}["Trusted timestamp"]
+    assert row.startswith("#10, ") and "signed by DigiCert (its certificate chains to R" in row
+
+    none = vm.home_state(status(timestamp_count=0, last_timestamp=None), now=NOW)
+    assert (none["level"], none["title"], none["action"]["id"]) == ("amber", "No trusted timestamp yet", "backup")
+    off = vm.home_state(status(timestamp_count=0, last_timestamp=None, timestamps_enabled=False), now=NOW)
+    assert off["level"] == "green" and "timestamped" not in off["message"]
+    assert "turned off in config" in {r["label"]: r["value"] for r in off["details"]}["Trusted timestamp"]
+
+    bad = vm.home_state(status(timestamps_ok=False, timestamps_message="1 of 1 timestamp(s) don't check out",
+                               timestamp_failures=["seq 10: the token is for a different hash"]), now=NOW)
+    assert (bad["level"], bad["title"]) == ("red", "A trusted timestamp doesn't check out")
+    rows = {r["label"]: r["value"] for r in bad["details"]}
+    assert rows["Timestamp problem"] == "seq 10: the token is for a different hash"
+
+    older = vm.home_state(status(last_anchor_seq=12, head_seq=12), now=NOW)
+    assert "has timestamped it" not in older["message"]
+    assert "Newer anchors aren't timestamped yet" in {r["label"]: r["value"] for r in older["details"]}["Trusted timestamp"]
+
+
+def test_backup_summary_mentions_the_timestamp():
+    stamped = result(anchored=True, push_tried=True, pushed=True, pushed_count=1,
+                     timestamp={"tsa_url": "http://timestamp.sectigo.com", "seq": 40})
+    assert vm.backup_summary(stamped)["text"].endswith("copied it to GitHub. Sectigo timestamped it.")
+    missed = result(anchored=True, push_tried=True, pushed=True, timestamp_error="no timestamp authority answered")
+    assert "next Back up now tries again" in vm.backup_summary(missed)["text"]

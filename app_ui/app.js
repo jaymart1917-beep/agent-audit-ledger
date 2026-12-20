@@ -301,7 +301,10 @@ async function fix(kind, btn) {
           : r.output ? { label: "View git output", fn: () => showOutput("Push output", r.output) } : null);
       if (state.page === "settings" && $("#backup-line span")) {
         const st = await call("settings").catch(() => null);
-        if (st) $("#backup-line span").textContent = `GitHub copy: ${st.backup}`;
+        if (st) {
+          $("#backup-line span").textContent = `GitHub copy: ${st.backup}`;
+          $("#timestamp-line span").textContent = st.timestamps;
+        }
       }
     } else if (kind === "anchor") {
       const r = await withBusy(() => call("anchor"), btn);
@@ -738,8 +741,9 @@ async function renderSettings(el, token) {
             <button class="btn" data-action="browse">${icon("folder")}Browse</button>
             <button class="btn primary" data-action="save-anchors">Save</button></div></div>
         <div class="note" id="backup-line">${icon("cloud", "sm")}<span>GitHub copy: ${esc(s.backup || "unknown")}</span></div>
+        <div class="note" id="timestamp-line">${icon("clock", "sm")}<span>${esc(s.timestamps || "")}</span></div>
         <div class="backup-row"><button class="btn" data-action="fix" data-fix="backup">${icon("cloud")}Back up now</button>
-          <span class="faint">Saves an anchor for anything new, commits it and pushes it to GitHub.</span></div>
+          <span class="faint">Anchors anything new, gets a trusted timestamp, commits and pushes to GitHub.</span></div>
         ${s.env_override ? `<div class="note amber">${icon("alert", "sm")}The AGENT_LEDGER_ANCHORS environment variable is set, so it overrides this folder.</div>` : ""}
         <p class="faint">Saved in config.local.toml, so the Claude Code hook uses the same folder.</p>
       </div></section>

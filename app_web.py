@@ -334,7 +334,20 @@ class Api:
         return dict(theme=s["theme"], anchors_repo=str(cfg.anchors_path.parent), anchors_file=str(cfg.anchors_path),
                     env_override=bool(os.environ.get("AGENT_LEDGER_ANCHORS")), ledger=str(cfg.db_path),
                     local_config=str(ROOT / "config.local.toml"), version=__version__,
-                    backup=service.push_status(service.anchors_repo(cfg.anchors_path)).message)
+                    backup=service.push_status(service.anchors_repo(cfg.anchors_path)).message,
+                    timestamps=self._timestamp_words(cfg))
+
+    @staticmethod
+    def _timestamp_words(cfg):
+        if not cfg.timestamp_enabled or not cfg.timestamp_urls:
+            return "Trusted timestamps are off ([timestamp] in config.toml)."
+        from agent_ledger.timestamp import last_timestamp
+        names = [vm.tsa_name({"tsa_url": u}) for u in cfg.timestamp_urls]
+        who = names[0] + (f", or {', '.join(names[1:])} if it doesn't answer" if names[1:] else "")
+        last = last_timestamp(cfg.anchors_path)
+        when = (f" Latest: entry #{last['seq']}, {vm.friendly_when(last['gen_time'])}, from {vm.tsa_name(last)}."
+                if last else " None yet.")
+        return f"Trusted timestamps from {who}.{when}"
 
     @exposed
     def save_theme(self, theme):

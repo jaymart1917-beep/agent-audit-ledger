@@ -336,3 +336,55 @@ def test_refuse_public_anchors_allows_a_nested_private_repo(tmp_path, monkeypatc
     git("init", "-q", "-b", "main", str(nested))
     service.refuse_public_anchors(nested / "anchors.jsonl")                    # its own repo: allowed
     service.refuse_public_anchors(tmp_path / "elsewhere" / "anchors.jsonl")    # outside: allowed
+
+
+# --- trusted timestamps in Back up now -------------------------------------------------------------
+
+TSA_REPLY = (Path(__file__).parent / "fixtures" / "tsa" / "timestamp.sectigo.com.tsr").read_bytes()
+
+
+def _fake_tsa(monkeypatch, fail=False):
+    """Stand in for the authority: return a saved real reply (for another hash) or fail."""
+    from agent_ledger import timestamp as ts
+
+    def fake(digest, url, timeout=15):
+        if fail:
+            raise OSError("offline")
+        tok = ts.parse_response(TSA_REPLY)
+        return TSA_REPLY, tok, ts.check_token(tok)
+    monkeypatch.setattr(ts, "request", fake)
+
+
+def test_back_up_now_timestamps_and_commits_the_token(ledger, cfg, anchors_repo, monkeypatch):
+    _git_env(monkeypatch)
+    _fake_tsa(monkeypatch)
+    fill(ledger, 3)
+    r = service.back_up_now(cfg=cfg)
+    assert r.pushed and r.timestamp["seq"] == 3 and r.timestamp["tsa_url"] == "http://timestamp.digicert.com"
+    files = git("ls-files", cwd=anchors_repo).stdout.split()
+    assert "timestamps/timestamps.jsonl" in files and "timestamps/seq-00000003-timestamp.digicert.com.tsr" in files
+    assert "timestamped by timestamp.digicert.com" in git("log", "-1", "--format=%s", cwd=anchors_repo).stdout
+    again = service.back_up_now(cfg=cfg)
+    assert again.timestamp is None and again.reason == "nothing-to-push"
+    # the saved reply is for another hash, so the check against this ledger must fail loudly
+    st = service.get_status(cfg=cfg)
+    assert not st.timestamps_ok and not st.ok and "different hash" in st.timestamp_failures[0]
+
+
+def test_back_up_now_when_no_authority_answers(ledger, cfg, anchors_repo, monkeypatch):
+    _git_env(monkeypatch)
+    _fake_tsa(monkeypatch, fail=True)
+    fill(ledger, 2)
+    r = service.back_up_now(cfg=cfg)
+    assert r.pushed and r.timestamp is None and "offline" in r.timestamp_error
+    _fake_tsa(monkeypatch)
+    later = service.back_up_now(cfg=cfg)                  # nothing new to anchor; it still gets the timestamp
+    assert (later.anchored, later.committed, later.pushed) == (False, True, True) and later.timestamp
+
+
+def test_timestamps_off_in_config(ledger, cfg, anchors_repo, monkeypatch):
+    _git_env(monkeypatch)
+    _fake_tsa(monkeypatch)
+    fill(ledger, 2)
+    r = service.back_up_now(cfg=cfg._replace(timestamp_enabled=False))
+    assert r.timestamp is None and r.timestamp_error == "" and r.pushed

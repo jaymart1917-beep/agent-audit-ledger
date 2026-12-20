@@ -122,6 +122,27 @@ git -C C:\Scripts\ledger-anchors push
 
 `anchor --commit` commits only the anchors file, and never pushes. It refuses to commit anchors into this repo. With `on_session_end = true`, the Claude Code hook does the anchor and commit for you at the end of every session, and the push stays a manual step.
 
+### Trusted timestamps
+
+You control both this PC and the GitHub account, so git dates can be faked: someone with both could rebuild the log, rewrite the anchors and push new history. A trusted timestamp closes that gap. A timestamp authority (TSA) signs "this hash existed at this time" with its own key, following RFC 3161. A rebuilt log has different hashes, and nobody can get a token dated in the past for them.
+
+`timestamp` (and **Back up now** in the app) sends the newest anchored entry hash to a TSA and keeps the signed reply in `timestamps/` next to the anchors file, with one line per token in `timestamps/timestamps.jsonl`. Back up now commits it with the anchors and pushes both. Only the 32-byte hash and a random nonce leave the PC. Timestamping the newest anchor covers every entry before it, because each entry's hash includes the one before.
+
+The defaults are DigiCert, then Sectigo if DigiCert doesn't answer. Both are free and need no account, and their certificates chain to roots Windows already trusts. Change them under `[timestamp]` in `config.toml`, or turn timestamps off there. The Claude Code hook never asks a TSA: a network call would slow the end of a session.
+
+`verify --anchors`, Home and every report check each stored token, with the standard library only ([agent_ledger/timestamp.py](agent_ledger/timestamp.py)):
+
+- the token is for the hash the ledger has at that seq, so a rewritten entry fails;
+- the TSA's signature (RSA, or ECDSA on P-256 and P-384) and the signed digest of the timestamp info, so an edited date fails;
+- the signing certificate is the one the token names, is meant for timestamping, and was valid at that time;
+- each certificate in the chain is signed by the next, up to a root in Windows' own store.
+
+Revocation isn't checked. To check a token with OpenSSL instead, using the TSA's root certificate:
+
+```powershell
+openssl ts -verify -in C:\Scripts\ledger-anchors\timestamps\seq-00000042-timestamp.digicert.com.tsr -digest <entry hash of seq 42> -CAfile <TSA root>.pem
+```
+
 ## Capturing Claude Code sessions
 
 `ledger_hook.py` reads the hook's JSON from stdin and appends one entry. It never prints anything, always exits 0, and logs any failure to `errors.log`. Claude Code is never blocked by it.
@@ -202,7 +223,7 @@ The app is a local HTML page in [app_ui/](app_ui/) shown with [pywebview](https:
 
 **Reports open inside the app.** Make report goes straight to the report. The app turns the report's Markdown into HTML itself ([agent_ledger/mdview.py](agent_ledger/mdview.py), standard library only): only the subset the reports use, and every bit of text is escaped, so a command or an AI summary in a report can't add markup to the page. **Save as PDF** prints the report with WebView2 to `reports/<name>.pdf` and opens it. The PDF is always light, even when the app is dark. Open file still opens the Markdown in your default app.
 
-**Back up now** does the routine in one click: it saves an anchor if there are new entries, commits the anchors file (including a change an earlier failed commit left behind), and pushes it. Each step is skipped when there's nothing to do, and it refuses on a broken chain or when the anchors folder is part of this public project. It's the main button whenever anchors are missing, new activity has gone unanchored for an hour, or anchors are waiting to be pushed, and it's also in Settings. After anchors have waited 3 days, Home says so in its title.
+**Back up now** does the routine in one click: it saves an anchor if there are new entries, gets the newest anchor a trusted timestamp, commits the anchors file and timestamps (including a change an earlier failed commit left behind), and pushes them. If no timestamp authority answers, the backup still goes ahead and the next one tries again. Each step is skipped when there's nothing to do, and it refuses on a broken chain or when the anchors folder is part of this public project. It's the main button whenever anchors are missing, new activity has gone unanchored for an hour, or anchors are waiting to be pushed, and it's also in Settings. After anchors have waited 3 days, Home says so in its title. Home turns red if a stored timestamp no longer matches the log, and amber until the first timestamp exists.
 
 The push status normally comes from this PC's own git refs, so it needs no network. "Check again" also runs `git fetch` in the anchors repo, so it can say GitHub has the latest anchor, or that GitHub has changes this PC doesn't. If a push fails, the app says why in plain words (sign-in expired, no connection, GitHub has newer anchors, repo not found) and can open a terminal in the anchors folder. Git is never allowed to show a login prompt, so a push can't hang.
 
@@ -281,8 +302,9 @@ The sign-off is appended as its own ledger entry, so it is chained like everythi
 | Command | What it does |
 |---|---|
 | `init` | Create the ledger, or restore dropped triggers |
-| `verify [--anchors]` | Walk the chain. Report the first broken seq, gaps and head. Exit 1 on any problem |
+| `verify [--anchors]` | Walk the chain. Report the first broken seq, gaps and head. With `--anchors`, also check anchors and timestamps. Exit 1 on any problem |
 | `anchor [--commit]` | Append the head to the anchors file, and optionally commit it |
+| `timestamp [--url] [--again]` | Get an RFC 3161 trusted timestamp for the newest anchor |
 | `record` | Append one entry by hand (`--payload` or `--payload-file`) |
 | `tail [-n] [--session] [--json]` | Show the newest entries |
 | `sessions` | List sessions |
@@ -295,7 +317,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 
 ## Tests
 
-233 tests, run with `pytest`. They cover:
+258 tests, run with `pytest`. They cover:
 
 - A clean chain verifies, and the hash formula matches this README.
 - Editing a payload directly in SQLite (triggers dropped first) fails at exactly that seq. So do edits to the payload hash or the actor.
@@ -306,6 +328,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 - Report, sign-off (including stale and mismatched reports), export, and the wrapper against a fake LLM server.
 - The desktop app's logic: status, push status and pushing against a local bare repo, sessions, report and sign-off. A smoke test opens the classic window and checks it loads.
 - The new app's plain-English layer: every status-card state and its priority, session badges, friendly names and times, push-failure explanations, the Recording card, the session timeline (pairing, flags, redaction), the change check behind auto-refresh, Back up now (each step, leftover commits, no GitHub remote, GitHub ahead, a failed push, refusing a public folder), the report preview (the Markdown subset, escaping of anything that looks like HTML, stale reports), and the Python API called with no window, including friendly errors and that reports can only be opened, previewed or saved as PDF from `reports/`.
+- Trusted timestamps: real tokens from DigiCert, Sectigo, FreeTSA and SSL.com (RSA, P-256 and P-384) check out; an edited date, signature or hash fails; the request encoding; a replayed reply with the wrong nonce; failing over to the next authority; Back up now committing the token, and still backing up when no authority answers. No test reaches the network: a guard in `conftest.py` blocks any host but localhost.
 - Checking with GitHub: a push from another clone shows as behind after a fetch, and as diverged once this PC also has a new anchor.
 
 The tests never call a real model.
@@ -318,7 +341,8 @@ The tests never call a real model.
 - **Capture depends on the hooks being on.** If hooks are turned off or the settings file is edited, nothing is recorded for that time, and the ledger can't tell. A change to `.claude/settings.json` made while hooks are on does show up as a Write.
 - **Redaction is pattern matching.** It misses secrets it has no pattern for. Token patterns need a non-alphanumeric character before them, so a key glued to other text (`xxxsk-ant-...`) is missed. The SHA-256 kept for long outputs covers the redacted text, so it proves what was stored. It can't prove the raw original.
 - **Controls see only what is recorded.** C3 sees writes made through Claude Code's file tools. A file written by a shell command (`Set-Content`, `>`) is not detected. C5 does not see WebSearch or network calls made inside scripts. C4 is a list of regexes, and an alias or an encoded command gets past it.
-- **Order and time.** Async hooks can append a fast tool's PostToolUse before its PreToolUse. C2 pairs by `tool_use_id`, so results are not affected, but the chain order can differ from the real order. `ts` is the time of writing, from the local clock. There is no trusted timestamping.
+- **Timestamps prove "no later than", and only if they're kept.** Someone who controls this PC and the GitHub account can delete the timestamps and get fresh ones for a rebuilt log, but those carry today's date. A reviewer has to notice that the timestamps are newer than they should be, or compare with an older copy of the anchors repo. Revocation of a TSA certificate isn't checked.
+- **Order and time.** Async hooks can append a fast tool's PostToolUse before its PreToolUse. C2 pairs by `tool_use_id`, so results are not affected, but the chain order can differ from the real order. `ts` is the time of writing, from the local clock. Trusted timestamps prove when the log reached an anchored state, not when each entry was written, and only as often as Back up now or `timestamp` runs.
 - **Claude Code hooks don't report token usage.** Token counts appear only for LLM calls made through the wrapper.
 - **SessionEnd re-reads the whole chain** before anchoring. That is fine at thousands of entries. A very large ledger would need to verify from the last anchor instead.
 - Tested on Windows 11 with Python 3.11 only.
@@ -342,6 +366,8 @@ agent_ledger/
   payload.py     normalize, redact, truncate
   verify.py      chain walk and anchor check
   anchor.py      write anchors, commit them in their own repo
+  timestamp.py   RFC 3161 timestamps: request, DER parsing, signature and chain checks
+  mdview.py      Markdown to escaped HTML for the report preview
   hooks.py       Claude Code hook entrypoint
   wrapper.py     session(), record(), traced_chat()
   controls.py    C1-C6
