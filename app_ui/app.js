@@ -203,6 +203,33 @@ function statusCard(s, justVerified = false) {
   </section>`;
 }
 
+function recordingCard(r) {
+  if (!r) return "";
+  const ic = { ok: "check", warn: "alert", info: "info" }[r.level] || "info";
+  const act = r.action ? `<button class="btn" data-action="open-errors">${icon("file")}${esc(r.action.label)}</button>` : "";
+  return `<section class="card recording ${esc(r.level)} rise" aria-label="Recording">
+    <div class="rec-head"><div class="rec-icon">${icon(ic)}</div>
+      <div class="grow"><h2 class="rec-title">${esc(r.title)}</h2><p class="rec-msg">${esc(r.message)}</p></div>${act}</div>
+    <dl class="rec-rows">${r.rows.map(x => `<div><dt>${esc(x.label)}</dt><dd>${esc(x.value)}</dd></div>`).join("")}</dl>
+  </section>`;
+}
+
+function pushProblem(r) {
+  const p = r.problem;
+  const m = openModal(`<div class="modal-head"><h2>${esc(p.title)}</h2></div>
+    <div class="modal-body"><p>${esc(p.text)}</p>
+      <details class="git-out"><summary>Git's output</summary><pre class="output">${esc(r.output)}</pre></details></div>
+    <div class="modal-foot"><button class="btn ghost" data-close>Close</button>
+      ${p.terminal ? `<button class="btn primary" data-term>${icon("terminal")}Open a terminal there</button>` : ""}</div>`);
+  m.el.querySelector("[data-term]")?.addEventListener("click", async e => {
+    try {
+      const repo = await withBusy(() => call("open_anchors_terminal"), e.currentTarget);
+      m.close();
+      toast("info", "Terminal opened", `In ${repo}. Run git push there.`);
+    } catch (err) { toast("error", "Couldn't open a terminal", err.message); }
+  });
+}
+
 function homeBody(d, justVerified) {
   const stat = (n, label, tone, filter) => `<button class="card stat rise" data-action="nav" data-page="sessions" data-filter="${filter}">
     <div class="stat-num">${n}</div><div class="stat-label"><span class="dot ${tone}"></span>${label}</div></button>`;
@@ -212,6 +239,7 @@ function homeBody(d, justVerified) {
       ${stat(d.counts.exceptions, "Have exceptions", "amber", "exceptions")}
       ${stat(d.counts.signed, "Signed off", "green", "signed")}
     </div>
+    ${recordingCard(d.recording)}
     <h2 class="section-title">Recent sessions ${d.total > 4 ? `<button class="link" data-action="nav" data-page="sessions">See all ${d.total} ${icon("chev-r", "sm")}</button>` : ""}</h2>
     ${d.recent.length ? `<div class="grid">${d.recent.map(sessionCard).join("")}</div>`
       : `<div class="card empty">${icon("stack")}<h3>No sessions yet</h3><p>Sessions appear here once Claude Code or one of your agents runs with the ledger switched on.</p></div>`}`;
@@ -244,18 +272,21 @@ async function fix(kind, btn) {
   try {
     if (kind === "settings") return go("settings");
     if (kind === "verify") {
-      const d = await withBusy(() => call("home"), btn);
+      const d = await withBusy(() => call("home", true), btn);
       state.home = d;
       updateChrome(d);
       if (state.page === "home") { $("#page").innerHTML = $("#page .page-head").outerHTML + homeBody(d, true); stagger($("#page")); }
-      if (d.state.level === "green") toast("success", "Everything checks out", "Nothing in the log has changed.");
+      if (d.state.level === "green") toast("success", "Everything checks out",
+        d.remote.ok ? "Nothing in the log has changed, and GitHub has the latest anchor." : "Nothing in the log has changed.");
       else toast(d.state.level === "red" ? "error" : "info", d.state.title, d.state.message);
+      if (d.remote.checked && !d.remote.ok && d.remote.message)
+        toast("info", "Couldn't check with GitHub", `${d.remote.message}. This shows what the PC last saw.`);
       return;
     }
     if (kind === "push") {
       const r = await withBusy(() => call("push"), btn);
       if (r.pushed) toast("success", "Anchors pushed to GitHub", "There's now a copy off this PC.", { label: "View git output", fn: () => showOutput("Push output", r.output) });
-      else toast("error", "The push didn't go through", "Git reported a problem.", { label: "View git output", fn: () => showOutput("Push output", r.output) });
+      else pushProblem(r);
     } else if (kind === "anchor") {
       const r = await withBusy(() => call("anchor"), btn);
       toast("success", r.written ? "Anchor saved" : "Already anchored",
@@ -608,6 +639,7 @@ document.addEventListener("click", async e => {
   if (a === "nav") return go(t.dataset.page, t.dataset.filter ? { filter: t.dataset.filter } : {});
   if (a === "open-session") return go("session", { id: t.dataset.id });
   if (a === "fix") return fix(t.dataset.fix, t);
+  if (a === "open-errors") return call("open_errors_log").catch(e => toast("info", "Nothing to open", e.message));
   if (a === "retry") return go(state.page);
   if (a === "toggle") {
     const open = t.getAttribute("aria-expanded") !== "true";

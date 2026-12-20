@@ -215,3 +215,82 @@ def test_set_anchors_repo(tmp_path):
     assert data["anchor"]["on_session_end"] is True
     with pytest.raises(ValueError, match="public"):
         appsettings.set_anchors_repo(ROOT, local)
+
+
+# --- unanchored entries, GitHub copy, push problems, recording card -------------------------
+
+NOW = datetime(2026, 12, 19, 18, 0, tzinfo=timezone.utc)
+
+
+def test_unanchored_entries_turn_amber_after_an_hour():
+    old = vm.home_state(status(head_seq=14, unanchored_since="2026-12-19T16:30:00Z"), now=NOW)
+    assert (old["level"], old["action"]["id"], old["title"]) == ("amber", "anchor", "New activity isn't anchored yet")
+    assert old["message"].startswith("4 entries since ") and "deleted from the end" in old["message"]
+    one = vm.home_state(status(head_seq=11, unanchored_since="2026-12-19T16:30:00Z"), now=NOW)
+    assert "1 entry since" in one["message"] and "isn't covered" in one["message"]
+    fresh = vm.home_state(status(head_seq=14, unanchored_since="2026-12-19T17:40:00Z"), now=NOW)
+    assert fresh["level"] == "green" and "4 newer entries will be covered by the next anchor" in fresh["message"]
+    # a broken chain or missing protection still wins
+    assert vm.home_state(status(head_seq=14, unanchored_since="2026-12-19T10:00:00Z", chain_ok=False),
+                         now=NOW)["level"] == "red"
+
+
+def test_github_copy_wording_and_mismatch():
+    green = vm.home_state(status())
+    assert "was pushed to GitHub" in green["message"] and "backed up" not in green["message"]
+    assert "as this PC last saw it" in {d["label"]: d["value"] for d in green["details"]}["GitHub copy"]
+    checked = vm.home_state(status(push=PushStatus("up-to-date", message="up to date", remote_checked=True)))
+    assert "GitHub has its latest anchor (checked just now)" in checked["message"]
+    for state in ("behind", "diverged"):
+        s = vm.home_state(status(push=PushStatus(state, behind=1)))
+        assert (s["level"], s["title"]) == ("amber", "GitHub's copy doesn't match this PC")
+
+
+@pytest.mark.parametrize("output, kind, terminal", [
+    ("fatal: could not read Username for 'https://github.com': terminal prompts disabled", "signin", True),
+    ("remote: Invalid username or password.\nfatal: Authentication failed", "signin", True),
+    ("git@github.com: Permission denied (publickey).", "signin", True),
+    (" ! [rejected]        main -> main (fetch first)", "rejected", True),
+    ("remote: Repository not found.", "notfound", False),
+    ("fatal: The current branch main has no upstream branch.", "upstream", True),
+    ("fatal: unable to access 'https://github.com/x/y.git/': Could not resolve host: github.com", "network", False),
+    ("git push timed out after 90 s", "network", False),
+    ("something odd", "other", False),
+])
+def test_push_problem(output, kind, terminal):
+    p = vm.push_problem(output)
+    assert (p["kind"], p["terminal"]) == (kind, terminal) and p["title"] and p["text"].endswith(".")
+
+
+def health(**kw):
+    base = dict(last=[dict(agent="claude-code", ts="2026-12-19T17:00:00Z", session="cc-1"),
+                      dict(agent="claim-verifier", ts="2026-12-18T09:00:00Z", session="cv-1")],
+                errors=[], days=7, hooks=["this project"], errors_log="errors.log")
+    base.update(kw)
+    return base
+
+
+def test_recording_card_states():
+    ok = vm.recording_card(health(), now=NOW)
+    assert (ok["level"], ok["title"], ok["action"]) == ("ok", "Recording is on", None)
+    rows = {r["label"]: r["value"] for r in ok["rows"]}
+    assert rows["Claude Code"].startswith("Last recorded Today, ") and rows["Claim Verifier"].startswith("Last recorded Yesterday")
+    assert rows["Problems, last 7 days"] == "None" and rows["Hooks set up in"] == "This project"
+
+    errs = [dict(ts="2026-12-19T12:00:00Z", stage="hook", kind="ValueError"),
+            dict(ts="2026-12-19T13:00:00Z", stage="auto_anchor_commit", kind="CalledProcessError")]
+    bad = vm.recording_card(health(errors=errs), now=NOW)
+    assert bad["level"] == "warn" and bad["title"] == "Recording hit 2 problems in the last 7 days"
+    assert "committing that anchor" in bad["message"] and bad["action"]["id"] == "errors"
+
+    quiet = vm.recording_card(health(last=[dict(agent="claude-code", ts="2026-12-14T10:00:00Z", session="s")]), now=NOW)
+    assert (quiet["level"], quiet["title"]) == ("info", "Nothing recorded lately")
+
+    off = vm.recording_card(health(hooks=[]), now=NOW)
+    assert (off["level"], off["title"]) == ("warn", "Recording may be off")
+    assert {r["label"]: r["value"] for r in off["rows"]}["Hooks set up in"] == "Not found"
+    never = vm.recording_card(health(hooks=[], last=[]), now=NOW)
+    assert never["title"] == "Claude Code isn't being recorded"
+    fresh = vm.recording_card(health(last=[]), now=NOW)
+    assert (fresh["level"], fresh["title"]) == ("info", "Nothing recorded from Claude Code yet")
+    assert vm.stage_words("wrapper.llm_call") == "recording from one of your Python agents"

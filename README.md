@@ -193,11 +193,15 @@ The app is a local HTML page in [app_ui/](app_ui/) shown with [pywebview](https:
 
 | Page | What's on it |
 |---|---|
-| Home | The status card (green "Everything checks out", amber for anchors not pushed or protection off, red "Something changed in the log"), counts of sessions to review, and recent sessions. Hashes, entry numbers and paths sit behind Details |
+| Home | The status card (green "Everything checks out"; amber for activity not anchored after an hour, anchors not pushed, a GitHub copy that doesn't match, or protection off; red "Something changed in the log"), counts of sessions to review, a Recording card, and recent sessions. Hashes, entry numbers and paths sit behind Details |
 | Sessions | One card per session with the agent's name, local time, action count and a badge: Needs review, Has exceptions or Signed off. Search and filter |
 | Session | A summary, the six checks in plain words ("Stayed in its folder") with each exception explained, Make report and Sign off. Technical details are collapsed |
 | Reports | Reports you've made, newest first. They open in your default app |
 | Settings | Theme (follows Windows by default) and the anchors repo folder, saved to `config.local.toml` so the hook uses it too |
+
+The push status normally comes from this PC's own git refs, so it needs no network. "Check again" also runs `git fetch` in the anchors repo, so it can say GitHub has the latest anchor, or that GitHub has changes this PC doesn't. If a push fails, the app says why in plain words (sign-in expired, no connection, GitHub has newer anchors, repo not found) and can open a terminal in the anchors folder. Git is never allowed to show a login prompt, so a push can't hang.
+
+The Recording card shows whether the hook is actually writing: the newest entry from each agent, recording errors from `errors.log` in the last 7 days (stage and error type only), and whether the hook is in this project's or your user Claude Code settings. It warns when the hook isn't set up, when recording hit errors, or when nothing has come from Claude Code for 3 days.
 
 ![A session with exceptions](docs/app-session.png)
 
@@ -282,7 +286,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 
 ## Tests
 
-185 tests, run with `pytest`. They cover:
+206 tests, run with `pytest`. They cover:
 
 - A clean chain verifies, and the hash formula matches this README.
 - Editing a payload directly in SQLite (triggers dropped first) fails at exactly that seq. So do edits to the payload hash or the actor.
@@ -292,7 +296,8 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 - Every control has a passing case and an exception case.
 - Report, sign-off (including stale and mismatched reports), export, and the wrapper against a fake LLM server.
 - The desktop app's logic: status, push status and pushing against a local bare repo, sessions, report and sign-off. A smoke test opens the classic window and checks it loads.
-- The new app's plain-English layer: every status-card state and its priority, session badges, friendly names and times, and the Python API called with no window, including friendly errors and that reports can only be opened from `reports/`.
+- The new app's plain-English layer: every status-card state and its priority, session badges, friendly names and times, push-failure explanations, the Recording card, and the Python API called with no window, including friendly errors and that reports can only be opened from `reports/`.
+- Checking with GitHub: a push from another clone shows as behind after a fetch, and as diverged once this PC also has a new anchor.
 
 The tests never call a real model.
 

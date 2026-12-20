@@ -375,3 +375,23 @@ pre.output { margin: 0; padding: var(--space-4); border-radius: var(--radius); b
 .narrative-toggle { margin-top: var(--space-3); }
 .page-title .badge { vertical-align: middle; margin-left: var(--space-2); font-family: var(--font); }
 .session-head .page-title { font-size: var(--text-xl); }
+
+/* Recording (hook health) card on Home */
+.recording { margin-top: var(--space-4); padding: var(--space-5) var(--space-6); }
+.recording.ok { --tone: var(--green); --tone-soft: var(--green-soft); }
+.recording.warn { --tone: var(--amber); --tone-soft: var(--amber-soft); border-color: color-mix(in srgb, var(--amber) 35%, var(--border)); }
+.recording.info { --tone: var(--blue); --tone-soft: var(--blue-soft); }
+.rec-head { display: flex; gap: var(--space-4); align-items: flex-start; }
+.rec-icon { width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; flex: none;
+  background: var(--tone-soft); color: var(--tone); }
+.rec-icon .icon { width: 20px; height: 20px; stroke-width: 2; }
+.rec-title { font: var(--weight-semibold) var(--text-base)/1.3 var(--font-display); }
+.rec-msg { color: var(--text-2); margin-top: 2px; max-width: 70ch; }
+.rec-rows { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: var(--space-3) var(--space-5);
+  margin-top: var(--space-4); padding-left: calc(36px + var(--space-4)); }
+.rec-rows div { display: grid; gap: 2px; align-content: start; }
+.rec-rows dt { color: var(--text-3); font-size: var(--text-xs); }
+.rec-rows dd { margin: 0; color: var(--text-2); font-size: var(--text-sm); }
+.git-out { margin-top: var(--space-2); }
+.git-out summary { cursor: pointer; color: var(--text-2); font-size: var(--text-sm); }
+.git-out .output { margin-top: var(--space-2); }

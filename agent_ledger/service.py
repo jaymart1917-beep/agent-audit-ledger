@@ -6,8 +6,10 @@ background thread. None of them touch Tkinter. That keeps them testable.
 
 from __future__ import annotations
 
+import json
 import subprocess
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .anchor import _git, last_anchor
@@ -26,10 +28,12 @@ def _open(db: Path | str | None, cfg: Config | None) -> Ledger:
 
 @dataclass
 class PushStatus:
-    state: str            # "up-to-date" | "ahead" | "no-upstream" | "not-a-repo" | "error"
+    state: str            # "up-to-date" | "ahead" | "behind" | "diverged" | "no-upstream" | "not-a-repo" | "error"
     ahead: int = 0
     upstream: str = ""
     message: str = ""
+    behind: int = 0               # commits on the upstream this clone doesn't have (known after a fetch)
+    remote_checked: bool = False  # True only right after a successful fetch
 
 
 @dataclass
@@ -49,6 +53,7 @@ class Status:
     last_anchor_seq: int | None
     last_anchor_at: str | None
     push: PushStatus = field(default_factory=lambda: PushStatus("error"))
+    unanchored_since: str | None = None   # ts of the oldest entry no anchor covers yet
 
     @property
     def ok(self) -> bool:
@@ -74,26 +79,53 @@ def push_status(repo: Path) -> PushStatus:
         if up.returncode != 0:
             return PushStatus("no-upstream", message="no upstream branch set: run `git push -u origin main` once")
         upstream = up.stdout.strip()
-        cnt = _git(repo, "rev-list", "--count", "@{u}..HEAD")
+        cnt = _git(repo, "rev-list", "--left-right", "--count", "HEAD...@{u}")
         if cnt.returncode != 0:
             return PushStatus("error", upstream=upstream, message=cnt.stderr.strip())
-        ahead = int(cnt.stdout.strip() or 0)
+        ahead, behind = (int(x) for x in cnt.stdout.split())
     except (OSError, subprocess.SubprocessError, ValueError) as e:
         return PushStatus("error", message=str(e))
+    if ahead and behind:
+        return PushStatus("diverged", ahead, upstream,
+                          f"{ahead} commit(s) here and {behind} on {upstream} that the other side doesn't have", behind)
+    if behind:
+        return PushStatus("behind", 0, upstream, f"{upstream} has {behind} commit(s) this PC doesn't have", behind)
     if ahead:
         return PushStatus("ahead", ahead, upstream, f"{ahead} commit(s) not pushed to {upstream}")
     return PushStatus("up-to-date", 0, upstream, f"up to date with {upstream}")
+
+
+def fetch_anchors(anchors_path: Path | None = None, timeout: float = 20.0) -> tuple[bool, str]:
+    """`git fetch` in the anchors repo, so push_status compares against what GitHub has now
+    instead of what this PC last saw. Never raises; returns (ok, message)."""
+    repo = anchors_repo(Path(anchors_path or load_config().anchors_path))
+    if not repo.is_dir():
+        return False, f"{repo} does not exist"
+    try:
+        if _git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").returncode != 0:
+            return False, "no upstream branch set"
+        p = _git(repo, "fetch", "--quiet", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, f"git fetch timed out after {timeout:.0f} s"
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, str(e)
+    if p.returncode != 0:
+        return False, (p.stderr.strip() or p.stdout.strip() or "git fetch failed").splitlines()[-1]
+    return True, "fetched"
 
 
 def get_status(db: Path | str | None = None, cfg: Config | None = None,
                anchors_path: Path | None = None) -> Status:
     cfg = cfg or load_config()
     anchors_path = Path(anchors_path or cfg.anchors_path)
+    last = last_anchor(anchors_path)
     with _open(db, cfg) as led:
         r = verify_chain(led.conn)
         a = verify_anchors(led.conn, anchors_path)
         db_path = led.db_path
-    last = last_anchor(anchors_path)
+        first_open = int(last.get("seq") or 0) + 1 if last else 1
+        row = led.conn.execute("SELECT ts FROM entries WHERE seq >= ? ORDER BY seq LIMIT 1",
+                               (first_open,)).fetchone()
     return Status(
         db_path=Path(db_path), anchors_path=anchors_path, count=r.count, head_seq=r.head_seq,
         head_hash=r.head_hash, chain_ok=r.ok, first_broken_seq=r.first_broken_seq,
@@ -102,7 +134,8 @@ def get_status(db: Path | str | None = None, cfg: Config | None = None,
         anchor_failures=[str(f) for f in a.failures],
         last_anchor_seq=last.get("seq") if last else None,
         last_anchor_at=last.get("anchored_at") if last else None,
-        push=push_status(anchors_repo(anchors_path)))
+        push=push_status(anchors_repo(anchors_path)),
+        unanchored_since=row[0] if row else None)
 
 
 # --- pushing anchors ---------------------------------------------------------
@@ -320,3 +353,73 @@ def restore_protection(db: Path | str | None = None, cfg: Config | None = None) 
         missing = missing_triggers(led.conn)
         ensure_schema(led.conn)
     return missing
+
+
+# --- recording health: is the hook actually writing? --------------------------------
+
+HOOK_MARKERS = ("ledger_hook", "agent_ledger.hooks")
+NOT_ACTIVITY = ("signoff", "correction_note")
+
+
+def hook_settings_files() -> list[tuple[str, Path]]:
+    home = Path.home() / ".claude"
+    return [("this project", ROOT / ".claude" / "settings.json"),
+            ("this project", ROOT / ".claude" / "settings.local.json"),
+            ("your user settings", home / "settings.json"),
+            ("your user settings", home / "settings.local.json")]
+
+
+def hooks_found(files: list[tuple[str, Path]] | None = None) -> list[str]:
+    """Which Claude Code settings files register the ledger hook (by label, no duplicates)."""
+    found: list[str] = []
+    for label, path in files if files is not None else hook_settings_files():
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if any(m in text for m in HOOK_MARKERS) and label not in found:
+            found.append(label)
+    return found
+
+
+def recent_errors(path: Path, since: datetime, max_bytes: int = 512_000) -> list[dict]:
+    """Recording errors (hook, auto-anchor, wrapper) logged since `since`, oldest first.
+    The app's own errors (source app_web) are left out. Only stage and error type are
+    returned, never the message, which can contain paths or input."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - max_bytes))
+            raw = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    out = []
+    for line in raw.splitlines():
+        try:
+            rec = json.loads(line)
+            ts = datetime.fromisoformat(str(rec["ts"]).replace("Z", "+00:00"))
+        except (ValueError, KeyError, TypeError):
+            continue
+        if rec.get("source") == "app_web" or ts.tzinfo is None or ts < since:
+            continue
+        err = str(rec.get("error") or "")
+        out.append(dict(ts=rec["ts"], stage=str(rec.get("stage") or "unknown"),
+                        kind=err.split(":", 1)[0] if err else "problem"))
+    return out
+
+
+def recording_health(db: Path | str | None = None, cfg: Config | None = None, days: int = 7,
+                     settings_files: list[tuple[str, Path]] | None = None,
+                     now: datetime | None = None) -> dict:
+    """Raw facts for the Home "Recording" card: the newest activity per agent,
+    recent recording errors and where the hook is registered."""
+    cfg = cfg or load_config()
+    now = now or datetime.now(timezone.utc)
+    with _open(db, cfg) as led:
+        q = ("SELECT e.agent, e.ts, e.session_id FROM entries e JOIN "
+             "(SELECT agent, MAX(seq) AS m FROM entries WHERE event_type NOT IN (?, ?) GROUP BY agent) x "
+             "ON e.seq = x.m ORDER BY e.seq DESC")
+        last = [dict(agent=a, ts=ts, session=sid) for a, ts, sid in led.conn.execute(q, NOT_ACTIVITY)]
+    return dict(last=last, errors=recent_errors(cfg.errors_log, now - timedelta(days=days)), days=days,
+                hooks=hooks_found(settings_files), errors_log=str(cfg.errors_log))

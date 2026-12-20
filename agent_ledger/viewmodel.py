@@ -125,9 +125,22 @@ def plural(n: int, word: str, many: str | None = None) -> str:
 
 # --- home status card ---------------------------------------------------------------
 
-def home_state(st: Status) -> dict:
+UNANCHORED_GRACE_MINUTES = 60   # a running session is anchored at SessionEnd; past this, say so
+
+
+def minutes_since(ts: str | None, now: datetime | None = None) -> float | None:
+    if not ts:
+        return None
+    try:
+        return ((now or datetime.now(timezone.utc)) - parse_ts(ts)).total_seconds() / 60
+    except (ValueError, TypeError):
+        return None
+
+
+def home_state(st: Status, now: datetime | None = None) -> dict:
     """The one status card: level (green/amber/red), title, a sentence, and the one fix."""
     behind = max(0, st.head_seq - (st.last_anchor_seq or 0)) if st.last_anchor_seq is not None else st.head_seq
+    waiting = minutes_since(st.unanchored_since, now) if behind else None
     if not st.chain_ok:
         where = f" The first problem is at entry {st.first_broken_seq}." if st.first_broken_seq else ""
         s = dict(level="red", title="Something changed in the log",
@@ -149,6 +162,21 @@ def home_state(st: Status) -> dict:
                  message="The log still checks out, but the guard that stops entries being edited was "
                          "removed. Turn it back on.",
                  action=dict(id="protect", label="Turn protection on"))
+    elif waiting is not None and waiting >= UNANCHORED_GRACE_MINUTES:
+        n = plural(behind, "entry", "entries")
+        verb, pron = ("isn't", "it") if behind == 1 else ("aren't", "they")
+        s = dict(level="amber", title="New activity isn't anchored yet",
+                 message=f"{n} since {friendly_when(st.unanchored_since, now)} "
+                         f"{verb} covered by an anchor. Until one is saved, "
+                         f"{pron} could be deleted from the end of the log without a "
+                         "trace. A Claude Code session saves one when it ends.",
+                 action=dict(id="anchor", label="Anchor now"))
+    elif st.push.state in ("behind", "diverged"):
+        s = dict(level="amber", title="GitHub's copy doesn't match this PC",
+                 message="The anchors on GitHub have changes this PC doesn't have. That happens if anchors "
+                         "were pushed from another computer, or if the GitHub copy was rewritten. Compare "
+                         "the two before you push.",
+                 action=dict(id="verify", label="Check again"))
     elif st.push.state == "ahead":
         s = dict(level="amber", title="Anchors not pushed yet",
                  message=f"Your log checks out. {plural(st.push.ahead, 'anchor')} "
@@ -161,9 +189,12 @@ def home_state(st: Status) -> dict:
                          "they only exist on this machine.",
                  action=dict(id="settings", label="Open Settings"))
     else:
+        backed = ("GitHub has its latest anchor (checked just now)." if st.push.remote_checked
+                  else "its latest anchor was pushed to GitHub.")
+        extra = (f" {plural(behind, 'newer entry', 'newer entries')} will be covered by the next anchor."
+                 if behind else "")
         s = dict(level="green", title="Everything checks out",
-                 message="Nothing in the log has changed since it was written, and its latest "
-                         "fingerprint is backed up on GitHub.",
+                 message=f"Nothing in the log has changed since it was written, and {backed}{extra}",
                  action=dict(id="verify", label="Check again"))
     s["details"] = status_details(st, behind)
     return s
@@ -177,8 +208,11 @@ def status_details(st: Status, behind: int) -> list[dict]:
         ("Anchor check", ("OK: " if st.anchors_ok else "FAILED: ") + st.anchors_message),
         ("Latest anchor", f"#{st.last_anchor_seq}, {friendly_when(st.last_anchor_at)}"
          if st.last_anchor_seq is not None else "none"),
-        ("Entries since that anchor", str(behind)),
-        ("GitHub copy", st.push.message or st.push.state),
+        ("Entries since that anchor", str(behind) + (f" (oldest {friendly_when(st.unanchored_since)})"
+                                                      if behind and st.unanchored_since else "")),
+        ("GitHub copy", (st.push.message or st.push.state)
+         + (" (checked with GitHub just now)" if st.push.remote_checked
+            else " (as this PC last saw it; Check again asks GitHub)")),
         ("Ledger file", str(st.db_path)),
         ("Anchors file", str(st.anchors_path)),
     ]
@@ -261,3 +295,99 @@ def session_detail(audit, controls_cfg: dict, report: dict, now: datetime | None
                 signoffs=[dict(reviewer=x.get("reviewer", ""), conclusion=x.get("conclusion_label", ""),
                                notes=x.get("notes", ""), when=friendly_when(x.get("_ts"), now),
                                entry=x.get("_seq")) for x in reversed(signoffs(s))])
+
+
+# --- a failed push, in plain words -----------------------------------------------------
+
+PUSH_PROBLEMS = [
+    ("signin", ("terminal prompts disabled", "could not read username", "authentication failed",
+                "invalid username or password", "permission denied (publickey)", "403",
+                "logon failed", "credential"),
+     "GitHub needs you to sign in again",
+     "The app can't show GitHub's sign-in window. Open a terminal in the anchors folder and run "
+     "git push once. After you've signed in there, the app can push again."),
+    ("rejected", ("rejected", "non-fast-forward", "fetch first"),
+     "GitHub has anchors this PC doesn't",
+     "Anchors were pushed from somewhere else, or the GitHub copy was changed. Look at the anchors "
+     "folder before you push again."),
+    ("notfound", ("repository not found", "does not appear to be a git repository"),
+     "Couldn't find the GitHub repo",
+     "Check the anchors folder's remote address, and that you're signed in to the account that owns it."),
+    ("upstream", ("has no upstream branch", "no upstream"),
+     "This folder isn't linked to GitHub yet",
+     "Open a terminal in the anchors folder and run git push -u origin main once."),
+    ("network", ("could not resolve host", "unable to access", "failed to connect", "timed out",
+                 "connection was reset", "network is unreachable"),
+     "Couldn't reach GitHub",
+     "Check your internet connection and try again."),
+]
+
+
+def push_problem(output: str) -> dict:
+    """Turn git's push output into a title, a sentence and (when it helps) a terminal button."""
+    low = (output or "").lower()
+    for kind, needles, title, text in PUSH_PROBLEMS:
+        if any(n in low for n in needles):
+            return dict(kind=kind, title=title, text=text, terminal=kind in ("signin", "upstream", "rejected"))
+    return dict(kind="other", title="The push didn't go through", text="Git reported a problem. "
+                "The git output has the details.", terminal=False)
+
+
+# --- recording health ---------------------------------------------------------------------
+
+QUIET_DAYS = 3
+STAGE_WORDS = {
+    "hook": "recording an event",
+    "auto_anchor": "saving the anchor when a session ended",
+    "auto_anchor_commit": "committing that anchor",
+}
+
+
+def stage_words(stage: str) -> str:
+    if stage.startswith("wrapper"):
+        return "recording from one of your Python agents"
+    return STAGE_WORDS.get(stage, "recording")
+
+
+def recording_card(h: dict, now: datetime | None = None) -> dict:
+    """The Home "Recording" card: is the hook actually writing to the log?"""
+    now = now or datetime.now(timezone.utc)
+    last = {r["agent"]: r for r in h["last"]}
+    cc = last.get("claude-code")
+    errors, days, hooks = h["errors"], h["days"], h["hooks"]
+    quiet = (minutes_since(cc["ts"], now) or 0) / 1440 if cc else None
+
+    rows = [dict(label=friendly_agent(r["agent"], r.get("session") or ""),
+                 value=f"Last recorded {friendly_when(r['ts'], now)}") for r in h["last"][:4]]
+    if errors:
+        latest = errors[-1]
+        rows.append(dict(label=f"Problems, last {days} days",
+                         value=f"{len(errors)} (latest {friendly_when(latest['ts'], now)}, "
+                               f"while {stage_words(latest['stage'])})"))
+    else:
+        rows.append(dict(label=f"Problems, last {days} days", value="None"))
+    rows.append(dict(label="Hooks set up in", value=", ".join(hooks).capitalize() if hooks else "Not found"))
+
+    if not hooks:
+        level, title = "warn", ("Claude Code isn't being recorded" if not cc else "Recording may be off")
+        message = ("The ledger hooks aren't in this project's or your user Claude Code settings, so new "
+                   "Claude Code sessions aren't recorded. If you set them up in another project, you can "
+                   "ignore this.")
+    elif errors:
+        level = "warn"
+        title = f"Recording hit {plural(len(errors), 'problem')} in the last {days} days"
+        message = (f"The latest was while {stage_words(errors[-1]['stage'])}, "
+                   f"{friendly_when(errors[-1]['ts'], now)}. Recording carries on, but that event may be "
+                   "missing from the log. The details are in errors.log.")
+    elif cc is None:
+        level, title = "info", "Nothing recorded from Claude Code yet"
+        message = "The hooks are set up. Entries appear here after a Claude Code session in that project."
+    elif quiet is not None and quiet >= QUIET_DAYS:
+        level, title = "info", "Nothing recorded lately"
+        message = (f"Nothing from Claude Code since {friendly_when(cc['ts'], now)}. If you've used Claude "
+                   "Code in a project with the hooks set up since then, recording may be off.")
+    else:
+        level, title = "ok", "Recording is on"
+        message = f"Claude Code activity is being written to the log. Last entry {friendly_when(cc['ts'], now)}."
+    return dict(level=level, title=title, message=message, rows=rows, errors=len(errors),
+                action=dict(id="errors", label="Open errors.log") if errors else None)

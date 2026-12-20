@@ -45,6 +45,10 @@ def test_boot_home_and_sessions(api):
     assert boot["theme"] == "system" and boot["welcome_seen"] is False
     home = ok(api.home())
     assert home["state"]["level"] == "amber" and home["state"]["action"]["id"] == "anchor"   # no anchor yet
+    assert home["remote"]["checked"] is False and home["recording"]["title"]
+    assert {r["label"] for r in home["recording"]["rows"]} >= {"Claude Code", "Claim Verifier", "Hooks set up in"}
+    checked = ok(api.home(True))                     # no anchors repo: the check fails quietly
+    assert checked["remote"]["checked"] is True and checked["remote"]["ok"] is False
     assert home["total"] == 3 and home["counts"] == {"review": 1, "exceptions": 2, "signed": 0}
     names = {c["id"]: c["name"] for c in ok(api.sessions())}
     assert names["synthetic-claimcheck-0003"] == "Claim Verifier"
@@ -116,3 +120,30 @@ def test_anchor_fix_turns_home_green_or_backup_warning(api, tmp_path):
 def test_friendly_error(exc, words):
     msg = app_web.friendly_error(exc)
     assert words in msg and "\n" not in msg and "Traceback" not in msg
+
+
+def test_push_failure_is_explained(api, monkeypatch):
+    out = "$ git -C x push\nfatal: could not read Username for 'https://github.com': terminal prompts disabled"
+    monkeypatch.setattr(app_web.service, "push_anchors",
+                        lambda: service.PushResult(False, out, service.PushStatus("ahead", 1)))
+    r = ok(api.push())
+    assert r["pushed"] is False and r["problem"]["kind"] == "signin" and r["problem"]["terminal"] is True
+    monkeypatch.setattr(app_web.service, "push_anchors",
+                        lambda: service.PushResult(True, "ok", service.PushStatus("up-to-date")))
+    assert ok(api.push())["problem"] is None
+
+
+def test_open_errors_log_and_recording_errors(api, tmp_path):
+    r = api.open_errors_log()
+    assert r["ok"] is False and "nothing has gone wrong" in r["error"]
+    (tmp_path / "errors.log").write_text(
+        json.dumps({"ts": app_web.datetime.now(app_web.timezone.utc).isoformat(), "stage": "hook",
+                    "error": "ValueError: x"}) + "\n", encoding="utf-8")
+    assert ok(api.open_errors_log()) is True and api.opened[-1].name == "errors.log"
+    rec = ok(api.home())["recording"]
+    assert rec["level"] == "warn" and rec["errors"] == 1 and rec["action"]["id"] == "errors"
+
+
+def test_anchors_terminal_needs_the_folder(api):
+    r = api.open_anchors_terminal()
+    assert r["ok"] is False and "Settings" in r["error"]

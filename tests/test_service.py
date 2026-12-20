@@ -146,3 +146,90 @@ def test_signoff_refusals(ledger, cfg, tmp_path):
 def test_report_path_for_is_safe():
     p = service.report_path_for("a/b:c", Path("x"))
     assert p.parent == Path("x") and "/" not in p.name and ":" not in p.name
+
+
+# --- GitHub check, unanchored entries, recording health --------------------------------
+
+def _push_from_other_clone(tmp_path, bare, name="other.txt"):
+    other = tmp_path / "other-clone"
+    if not other.exists():
+        git("clone", "-q", "-b", "main", str(bare), str(other))
+    (other / name).write_text("x\n", encoding="utf-8")
+    git("add", name, cwd=other)
+    git("commit", "-q", "-m", name, cwd=other)
+    git("push", "-q", "origin", "HEAD:main", cwd=other)
+
+
+def test_fetch_shows_behind_and_diverged(tmp_path, cfg, ledger, anchors_repo, monkeypatch):
+    bare = tmp_path / "remote.git"
+    _push_from_other_clone(tmp_path, bare)
+    assert service.push_status(anchors_repo).state == "up-to-date"      # local refs don't know yet
+    assert service.fetch_anchors(cfg.anchors_path) == (True, "fetched")
+    ps = service.push_status(anchors_repo)
+    assert (ps.state, ps.behind, ps.ahead) == ("behind", 1, 0)
+
+    fill(ledger, 2)
+    _commit_head_anchor(ledger, cfg, monkeypatch)
+    ps = service.push_status(anchors_repo)
+    assert (ps.state, ps.ahead, ps.behind) == ("diverged", 1, 1)
+    r = service.push_anchors(cfg.anchors_path)
+    assert not r.ok and "rejected" in r.output.lower()
+
+
+def test_fetch_without_upstream_or_remote(tmp_path, cfg):
+    repo = cfg.anchors_path.parent
+    git("init", "-q", "-b", "main", str(repo))
+    assert service.fetch_anchors(cfg.anchors_path) == (False, "no upstream branch set")
+    git("remote", "add", "origin", str(tmp_path / "gone.git"), cwd=repo)
+    git("config", "branch.main.remote", "origin", cwd=repo)
+    git("config", "branch.main.merge", "refs/heads/main", cwd=repo)
+    ok, msg = service.fetch_anchors(cfg.anchors_path)
+    assert not ok and msg
+
+
+def test_status_unanchored_since(ledger, cfg):
+    fill(ledger, 3)
+    assert service.get_status(cfg=cfg).unanchored_since == ledger.conn.execute(
+        "SELECT ts FROM entries WHERE seq = 1").fetchone()[0]
+    write_anchor(ledger.conn, cfg.anchors_path)
+    assert service.get_status(cfg=cfg).unanchored_since is None
+    fill(ledger, 2)
+    st = service.get_status(cfg=cfg)
+    assert st.unanchored_since == ledger.conn.execute("SELECT ts FROM entries WHERE seq = 4").fetchone()[0]
+
+
+def test_recent_errors_skips_app_and_old(tmp_path):
+    import json
+    from datetime import datetime, timezone
+    log = tmp_path / "errors.log"
+    lines = [
+        {"ts": "2026-12-01T10:00:00Z", "stage": "hook", "error": "ValueError: old"},
+        {"ts": "2026-12-19T10:00:00Z", "stage": "hook", "error": "JSONDecodeError: bad input C:/secret/path"},
+        {"ts": "2026-12-19T11:00:00Z", "source": "app_web", "where": "home", "error": "LookupError: x"},
+        {"ts": "2026-12-19T12:00:00Z", "stage": "auto_anchor", "reason": "chain broken"},
+    ]
+    log.write_text("\n".join(json.dumps(l) for l in lines) + "\nnot json\n", encoding="utf-8")
+    got = service.recent_errors(log, datetime(2026, 12, 12, tzinfo=timezone.utc))
+    assert got == [{"ts": "2026-12-19T10:00:00Z", "stage": "hook", "kind": "JSONDecodeError"},
+                   {"ts": "2026-12-19T12:00:00Z", "stage": "auto_anchor", "kind": "problem"}]
+    assert service.recent_errors(tmp_path / "missing.log", datetime(2026, 1, 1, tzinfo=timezone.utc)) == []
+
+
+def test_hooks_found(tmp_path):
+    proj, user = tmp_path / "p.json", tmp_path / "u.json"
+    proj.write_text('{"hooks": {"Stop": [{"hooks": [{"args": ["-S", "ledger_hook.py"]}]}]}}', encoding="utf-8")
+    user.write_text('{"model": "x"}', encoding="utf-8")
+    files = [("this project", proj), ("this project", tmp_path / "missing.json"), ("your user settings", user)]
+    assert service.hooks_found(files) == ["this project"]
+    assert service.hooks_found([]) == []
+    # the real project registers the hook (that's what the ledger dogfoods)
+    assert "this project" in service.hooks_found()
+
+
+def test_recording_health(ledger, cfg):
+    ledger.append("cc-1", "claude-code", "tool_call", "claude", {"i": 1})
+    ledger.append("cv-1", "claim-verifier", "llm_call", "claim-verifier", {"i": 2})
+    ledger.append("cc-1", "agent-ledger", "signoff", "reviewer:Pat", {"i": 3})   # not activity
+    h = service.recording_health(cfg=cfg, settings_files=[])
+    assert [r["agent"] for r in h["last"]] == ["claim-verifier", "claude-code"]
+    assert h["errors"] == [] and h["hooks"] == [] and h["days"] == 7

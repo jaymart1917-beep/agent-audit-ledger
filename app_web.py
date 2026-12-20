@@ -123,11 +123,25 @@ class Api:
         return [vm.session_card(a) for a in reversed(audits)]
 
     @exposed
-    def home(self):
-        state = vm.home_state(service.get_status())
+    def home(self, check_remote=False):
+        remote = dict(checked=False, ok=False, message="")
+        if check_remote:                     # "Check again": ask GitHub, not just this PC's refs
+            ok, msg = service.fetch_anchors()
+            remote = dict(checked=True, ok=ok, message="" if ok or "no upstream" in msg
+                          else vm.push_problem(msg)["title"])
+        st = service.get_status()
+        if remote["ok"]:
+            st.push.remote_checked = True
+        state = vm.home_state(st)
         cards = self._cards()
         counts = {k: sum(1 for c in cards if c["badge"]["kind"] == k) for k in ("review", "exceptions", "signed")}
-        return dict(state=state, recent=cards[:4], counts=counts, total=len(cards))
+        try:
+            recording = vm.recording_card(service.recording_health())
+        except Exception as e:               # the card is extra: never let it break Home
+            log_error("recording_health", e)
+            recording = None
+        return dict(state=state, recent=cards[:4], counts=counts, total=len(cards),
+                    recording=recording, remote=remote)
 
     @exposed
     def sessions(self):
@@ -147,7 +161,29 @@ class Api:
     @exposed
     def push(self):
         r = service.push_anchors()
-        return dict(pushed=r.ok, output=r.output, status=r.status.message)
+        return dict(pushed=r.ok, output=r.output, status=r.status.message,
+                    problem=None if r.ok else vm.push_problem(r.output))
+
+    @exposed
+    def open_anchors_terminal(self):
+        repo = service.anchors_repo(load_config().anchors_path)
+        if not repo.is_dir():
+            raise RuntimeError(f"the anchors folder {repo} doesn't exist. Pick the right one in Settings")
+        for cmd in (["wt.exe", "-d", str(repo)], ["pwsh.exe", "-NoExit"], ["powershell.exe", "-NoExit"]):
+            try:
+                subprocess.Popen(cmd, cwd=str(repo), creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+                return str(repo)
+            except OSError:
+                continue
+        raise RuntimeError("couldn't open a terminal. Open one yourself in " + str(repo))
+
+    @exposed
+    def open_errors_log(self):
+        path = load_config().errors_log
+        if not path.is_file():
+            raise RuntimeError("errors.log doesn't exist yet, so nothing has gone wrong")
+        open_path(path)
+        return True
 
     @exposed
     def anchor(self):
