@@ -16,6 +16,7 @@ from agent_ledger.config import ROOT
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "examples"))
 import app_web  # noqa: E402
+from agent_ledger.store import Ledger  # noqa: E402
 import make_synthetic  # noqa: E402
 
 
@@ -58,7 +59,7 @@ def test_boot_home_and_sessions(api):
 
 def test_report_and_sign_off_flow(api, tmp_path):
     made = ok(api.make_report("synthetic-clean-0001", False))
-    assert made["name"] == "synthetic-clean-0001.md" and api.opened[-1].name == made["name"]
+    assert made["name"] == "synthetic-clean-0001.md" and api.opened == []     # the app previews it now
     assert ok(api.session("synthetic-clean-0001"))["report"]["state"] == "current"
     signed = ok(api.sign_off("synthetic-clean-0001", "Pat", "approved", "Looks right"))
     assert signed["reviewer"] == "Pat" and signed["conclusion"] == "Approved"
@@ -169,3 +170,46 @@ def test_backup_api(api, monkeypatch):
     monkeypatch.setattr(app_web.service, "back_up_now", lambda: failed)
     d = ok(api.backup())
     assert d["problem"]["kind"] == "signin" and d["summary"]["kind"] == "error"
+
+
+# --- report preview ------------------------------------------------------------------------------
+
+def test_report_preview(api, tmp_path):
+    name = ok(api.make_report("synthetic-exceptions-0002", False))["name"]
+    d = ok(api.report_preview(name))
+    assert (d["title"], d["session"], d["state"], d["signed"], d["too_big"]) == \
+        ("Claude Code", "synthetic-exceptions-0002", "current", False, False)
+    assert d["made"].startswith("Today, ")
+    assert [s["title"] for s in d["sections"]][:3] == ["Activity summary", "Controls matrix", "Exceptions detail"]
+    assert '<strong class="md-exc">EXCEPTION</strong>' in d["html"] and "agent-ledger-report" not in d["html"]
+    assert "<script" not in d["html"]
+
+    with Ledger(tmp_path / "ledger.db") as led:          # new activity: the report no longer covers it
+        led.append("synthetic-exceptions-0002", "claude-code", "Stop", "claude", {})
+    assert ok(api.report_preview(name))["state"] == "stale"
+
+
+def test_report_preview_escapes_ledger_text(api, tmp_path):
+    (tmp_path / "reports").mkdir()
+    evil = "# Hi <img src=x onerror=alert(1)>\n\n| a |\n|---|\n| `<script>x</script>` **<b>bold</b>** |\n"
+    (tmp_path / "reports" / "evil.md").write_text(evil, encoding="utf-8")
+    d = ok(api.report_preview("evil.md"))
+    assert d["state"] == "none" and d["title"] == "Report"
+    assert "<img" not in d["html"] and "<script>" not in d["html"] and "<b>" not in d["html"]
+    assert "&lt;img src=x onerror=alert(1)&gt;" in d["html"]
+
+
+def test_report_preview_only_reads_reports(api, tmp_path):
+    (tmp_path / "secret.md").write_text("x", encoding="utf-8")
+    (tmp_path / "reports").mkdir()
+    (tmp_path / "reports" / "notes.txt").write_text("x", encoding="utf-8")
+    for name in ("../secret.md", "notes.txt", "missing.md", str(tmp_path / "secret.md")):
+        r = api.report_preview(name)
+        assert r["ok"] is False, name
+    assert api.save_report_pdf("../secret.md")["ok"] is False
+
+
+def test_save_report_pdf_needs_the_window(api):
+    name = ok(api.make_report("synthetic-clean-0001", False))["name"]
+    r = api.save_report_pdf(name)                        # no window in tests
+    assert r["ok"] is False and api.opened == []

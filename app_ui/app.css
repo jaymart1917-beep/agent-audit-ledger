@@ -437,3 +437,67 @@ pre.output { margin: 0; padding: var(--space-4); border-radius: var(--radius); b
   background: var(--surface); box-shadow: var(--shadow-2); border: 1px solid var(--border); font-size: var(--text-sm);
   animation: rise var(--dur) var(--ease) both; }
 .new-pill .icon { color: var(--accent); }
+
+/* report preview */
+.report-head { margin-bottom: var(--space-4); }
+.report-head .page-sub .mono { font-family: var(--font-mono); font-size: var(--text-xs); }
+.report-note { display: flex; align-items: center; gap: var(--space-3); margin-bottom: var(--space-4); }
+.report-toc { display: flex; flex-wrap: wrap; gap: var(--space-1); padding: 3px; margin-bottom: var(--space-4);
+              border-radius: var(--radius); background: var(--surface-2); width: fit-content; max-width: 100%; }
+.report-toc .chip:hover { background: var(--surface); }
+.report-doc { padding: var(--space-8) var(--space-10); }
+.report-doc .skel-line { margin-bottom: var(--space-3); }
+
+.md { color: var(--text); line-height: var(--leading); font-size: var(--text-base); overflow-wrap: break-word; }
+.md > :first-child { margin-top: 0; }
+.md h1 { font-family: var(--font-display); font-size: var(--text-xl); font-weight: var(--weight-semibold); margin: 0 0 var(--space-5); }
+.md h2 { font-family: var(--font-display); font-size: var(--text-lg); font-weight: var(--weight-semibold);
+         margin: var(--space-10) 0 var(--space-4); padding-top: var(--space-6); border-top: 1px solid var(--border);
+         scroll-margin-top: var(--space-6); }
+.md h3 { font-size: var(--text-base); font-weight: var(--weight-semibold); margin: var(--space-6) 0 var(--space-2); }
+.md h4 { font-size: var(--text-sm); font-weight: var(--weight-semibold); margin: var(--space-5) 0 var(--space-2); }
+.md p { margin: var(--space-3) 0; }
+.md ul { margin: var(--space-2) 0 var(--space-4); padding-left: var(--space-6); }
+.md li { margin: var(--space-1) 0; }
+.md code { font-family: var(--font-mono); font-size: .86em; background: var(--surface-2); border: 1px solid var(--border);
+           border-radius: 5px; padding: 0 .3em; }
+.md pre.md-code { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius);
+                  padding: var(--space-3) var(--space-4); overflow-x: auto; white-space: pre; }
+.md pre.md-code code { background: none; border: 0; padding: 0; }
+.md blockquote { margin: var(--space-4) 0; padding: var(--space-1) var(--space-4); border-left: 3px solid var(--amber);
+                 background: var(--amber-soft); border-radius: 0 var(--radius) var(--radius) 0; }
+.md-table { overflow-x: auto; margin: var(--space-3) 0 var(--space-5); border: 1px solid var(--border); border-radius: var(--radius); }
+.md table { border-collapse: collapse; width: 100%; font-size: var(--text-sm); }
+.md th, .md td { text-align: left; vertical-align: top; padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--border); }
+.md th { background: var(--surface-2); color: var(--text-2); font-weight: var(--weight-semibold); white-space: nowrap; }
+.md tr:last-child td { border-bottom: 0; }
+.md .md-pass { color: var(--green); }
+.md .md-exc { color: var(--amber); }
+.md .md-pass, .md .md-exc { white-space: nowrap; }
+.md code.md-long { overflow-wrap: anywhere; }
+
+/* Save as PDF prints the page: only the report, always light */
+@media print {
+  @page { margin: 14mm 12mm; background: #fff; }
+  :root, :root[data-theme] { color-scheme: light !important; --bg: #fff !important; }
+  html, body { background: #fff !important; height: auto !important; overflow: visible !important; }
+  .splash, .sidebar, .toasts, #progress, #modal-root, .back, .report-head .head-actions, .report-toc, .report-note,
+  .new-pill { display: none !important; }
+  .shell, .main, .page { display: block !important; height: auto !important; overflow: visible !important;
+                       padding: 0 !important; margin: 0 !important; max-width: none !important; }
+  .report-head { margin: 0 0 4mm; }
+  .page-title, .page-sub { color: #16202b !important; }
+  .report-doc { border: 0 !important; box-shadow: none !important; padding: 0 !important; background: #fff !important;
+                animation: none !important; opacity: 1 !important; transform: none !important; }
+  .md { color: #16202b !important; font-size: 10pt; }
+  .md h2 { border-top-color: #cfd4db !important; break-after: avoid; }
+  .md h3, .md h4 { break-after: avoid; }
+  .md code, .md pre.md-code, .md th { background: #f0f2f5 !important; color: #16202b !important; border-color: #e2e5ea !important; }
+  .md-table, .md th, .md td { border-color: #e2e5ea !important; }
+  .md tr { break-inside: avoid; }
+  .md blockquote { background: #fdf1dc !important; border-left-color: #a85f00 !important; }
+  .md .md-pass { color: #18804a !important; }
+  .md .md-exc { color: #a85f00 !important; }
+  .md-table { overflow: visible !important; }
+  .md pre.md-code { white-space: pre-wrap !important; overflow: visible !important; overflow-wrap: anywhere; }
+}

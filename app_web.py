@@ -17,6 +17,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,7 +26,9 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 from agent_ledger import __version__, appsettings, service  # noqa: E402
+from agent_ledger import mdview                              # noqa: E402
 from agent_ledger import viewmodel as vm                     # noqa: E402
+from agent_ledger.audit import read_report_marker            # noqa: E402
 from agent_ledger.config import load_config                  # noqa: E402
 
 UI_DIR = ROOT / "app_ui"
@@ -101,6 +104,47 @@ def windows_prefers_dark() -> bool:
             return winreg.QueryValueEx(k, "AppsUseLightTheme")[0] == 0
     except OSError:
         return False
+
+
+# --- reports ----------------------------------------------------------------------------------
+
+PREVIEW_MAX_CHARS = 2_000_000
+
+
+def report_file(name) -> Path:
+    """Only Markdown files directly in reports/: the page can't name anything else."""
+    path = (service.REPORTS_DIR / Path(str(name)).name).resolve()
+    if path.parent != service.REPORTS_DIR.resolve() or path.suffix.lower() != ".md" or not path.is_file():
+        raise FileNotFoundError("report not found")
+    return path
+
+
+def print_to_pdf(win, pdf: Path, timeout: float = 60.0) -> None:
+    """WebView2's PrintToPdfAsync on the UI thread; wait for it here. Print CSS shapes the page."""
+    from System import Action
+    box: dict = {}
+
+    def start():
+        try:
+            core = win.native.webview.CoreWebView2
+            ps = core.Environment.CreatePrintSettings()
+            ps.ShouldPrintBackgrounds = True
+            ps.ShouldPrintHeaderAndFooter = False
+            box["task"] = core.PrintToPdfAsync(str(pdf), ps)
+        except Exception as e:                 # noqa: BLE001 - reported to the page below
+            box["error"] = e
+
+    win.native.Invoke(Action(start))
+    if "error" in box:
+        raise RuntimeError(f"WebView2 couldn't print: {box['error']}")
+    end = time.monotonic() + timeout
+    task = box["task"]
+    while not task.IsCompleted:
+        if time.monotonic() > end:
+            raise TimeoutError("saving the PDF took too long")
+        time.sleep(0.1)
+    if task.IsFaulted or not task.Result:
+        raise RuntimeError("WebView2 couldn't write the PDF. Is the file open in another app?")
 
 
 # --- the API the page calls -------------------------------------------------------------------
@@ -215,16 +259,47 @@ class Api:
     @exposed
     def make_report(self, session_id, narrative=False):
         r = service.make_session_report(str(session_id), narrative=bool(narrative))
-        open_path(r.path)
         return dict(name=r.path.name, exceptions=r.exceptions)
 
     @exposed
     def open_report(self, name):
-        path = (service.REPORTS_DIR / Path(str(name)).name).resolve()   # only files in reports/
-        if path.parent != service.REPORTS_DIR.resolve() or not path.is_file():
-            raise FileNotFoundError("report not found")
-        open_path(path)
+        open_path(report_file(name))
         return True
+
+    @exposed
+    def report_preview(self, name):
+        path = report_file(name)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        marker = read_report_marker(text[:2000])
+        scope = marker.get("scope", "")
+        session = scope.split(":", 1)[1] if scope.startswith("session:") else ""
+        made_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+        out = dict(name=path.name, session=session, title="Several sessions" if scope else "Report",
+                   made=vm.friendly_when(made_at), state="none", signed=False, too_big=False)
+        if session:
+            try:
+                audit, _ = service.audit_one(session)
+                card = vm.session_card(audit)
+                covered = int(marker.get("covers_last_seq", "-1") or -1)
+                out.update(title=card["name"], when=card.get("when", ""), signed=card["badge"]["kind"] == "signed",
+                           state="current" if covered == audit.last_activity_seq else "stale")
+            except LookupError:
+                out["state"] = "gone"                  # the session isn't in this ledger
+        if len(text) > PREVIEW_MAX_CHARS:
+            out["too_big"] = True
+            text = text[:PREVIEW_MAX_CHARS]
+        out.update(mdview.render(text))
+        return out
+
+    @exposed
+    def save_report_pdf(self, name):
+        """Print the preview on screen to reports/<name>.pdf with WebView2, then open it."""
+        pdf = report_file(name).with_suffix(".pdf")
+        if self._window is None:
+            raise RuntimeError("the app window isn't ready yet")
+        print_to_pdf(self._window, pdf)
+        open_path(pdf)
+        return dict(name=pdf.name)
 
     @exposed
     def reports(self):

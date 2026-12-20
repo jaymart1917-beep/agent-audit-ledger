@@ -196,8 +196,11 @@ The app is a local HTML page in [app_ui/](app_ui/) shown with [pywebview](https:
 | Home | The status card (green "Everything checks out"; amber for activity not anchored after an hour, anchors not pushed, a GitHub copy that doesn't match, or protection off; red "Something changed in the log"), counts of sessions to review, a Recording card, and recent sessions. Hashes, entry numbers and paths sit behind Details |
 | Sessions | One card per session with the agent's name, local time, action count and a badge: Needs review, Has exceptions or Signed off. Search and filter |
 | Session | A summary, the six checks in plain words ("Stayed in its folder") with each exception explained, a timeline of what happened, Make report and Sign off. Technical details are collapsed |
-| Reports | Reports you've made, newest first. They open in your default app |
+| Reports | Reports you've made, newest first |
+| Report | A report read inside the app: section links, PASS/EXCEPTION in color, a warning with Make it again when the session changed after the report was made, Sign off, Save as PDF and Open file |
 | Settings | Theme (follows Windows by default) and the anchors repo folder, saved to `config.local.toml` so the hook uses it too |
+
+**Reports open inside the app.** Make report goes straight to the report. The app turns the report's Markdown into HTML itself ([agent_ledger/mdview.py](agent_ledger/mdview.py), standard library only): only the subset the reports use, and every bit of text is escaped, so a command or an AI summary in a report can't add markup to the page. **Save as PDF** prints the report with WebView2 to `reports/<name>.pdf` and opens it. The PDF is always light, even when the app is dark. Open file still opens the Markdown in your default app.
 
 **Back up now** does the routine in one click: it saves an anchor if there are new entries, commits the anchors file (including a change an earlier failed commit left behind), and pushes it. Each step is skipped when there's nothing to do, and it refuses on a broken chain or when the anchors folder is part of this public project. It's the main button whenever anchors are missing, new activity has gone unanchored for an hour, or anchors are waiting to be pushed, and it's also in Settings. After anchors have waited 3 days, Home says so in its title.
 
@@ -292,7 +295,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 
 ## Tests
 
-223 tests, run with `pytest`. They cover:
+233 tests, run with `pytest`. They cover:
 
 - A clean chain verifies, and the hash formula matches this README.
 - Editing a payload directly in SQLite (triggers dropped first) fails at exactly that seq. So do edits to the payload hash or the actor.
@@ -302,7 +305,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 - Every control has a passing case and an exception case.
 - Report, sign-off (including stale and mismatched reports), export, and the wrapper against a fake LLM server.
 - The desktop app's logic: status, push status and pushing against a local bare repo, sessions, report and sign-off. A smoke test opens the classic window and checks it loads.
-- The new app's plain-English layer: every status-card state and its priority, session badges, friendly names and times, push-failure explanations, the Recording card, the session timeline (pairing, flags, redaction), the change check behind auto-refresh, Back up now (each step, leftover commits, no GitHub remote, GitHub ahead, a failed push, refusing a public folder), and the Python API called with no window, including friendly errors and that reports can only be opened from `reports/`.
+- The new app's plain-English layer: every status-card state and its priority, session badges, friendly names and times, push-failure explanations, the Recording card, the session timeline (pairing, flags, redaction), the change check behind auto-refresh, Back up now (each step, leftover commits, no GitHub remote, GitHub ahead, a failed push, refusing a public folder), the report preview (the Markdown subset, escaping of anything that looks like HTML, stale reports), and the Python API called with no window, including friendly errors and that reports can only be opened, previewed or saved as PDF from `reports/`.
 - Checking with GitHub: a push from another clone shows as behind after a fetch, and as diverged once this PC also has a new anchor.
 
 The tests never call a real model.

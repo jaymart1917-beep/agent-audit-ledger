@@ -155,7 +155,9 @@ async function go(page, params = {}) {
   state.page = page;
   if (params.id) state.sessionId = params.id;
   if (params.filter) state.filter = params.filter;
-  const navPage = page === "session" ? "sessions" : page;
+  if (params.report) state.report = params.report;
+  const navPage = page === "session" ? "sessions"
+    : page === "report" ? (state.reportBack?.page === "session" ? "sessions" : "reports") : page;
   $$(".nav-item").forEach(b => b.setAttribute("aria-current", b.dataset.page === navPage ? "page" : "false"));
   const el = $("#page");
   const token = ++state.nav;
@@ -542,9 +544,10 @@ async function makeReport(btn, quiet = false) {
   const narrative = !!$("#narrative")?.checked;
   try {
     const r = await withBusy(() => call("make_report", state.sessionId, narrative), btn);
-    if (!quiet) toast("success", "Report ready", `${r.name} opened in your default app.`);
-    await reloadSession();
     state.sessions = null;
+    if (quiet) { await reloadSession(); return r; }
+    toast("success", "Report ready", r.exceptions ? `It lists ${r.exceptions} exception${r.exceptions === 1 ? "" : "s"}.` : "No exceptions.");
+    openReport(r.name);
     return r;
   } catch (e) {
     if (!quiet) toast("error", "Couldn't make the report", e.message);
@@ -626,7 +629,7 @@ function openSignoff() {
 /* --- Reports ------------------------------------------------------------------------------- */
 async function renderReports(el, token) {
   el.innerHTML = `<div class="page-head"><div><h1 class="page-title">Reports</h1>
-      <p class="page-sub">Audit reports you've made, newest first. They open in your default app.</p></div>
+      <p class="page-sub">Audit reports you've made, newest first. Open one to read it here or save it as a PDF.</p></div>
       <button class="btn" data-action="open-folder">${icon("folder")}Open folder</button></div>
     <div id="reports-list" class="card list">${'<div class="row"><div class="grow"><div class="skel skel-line"></div><div class="skel skel-line"></div></div></div>'.repeat(4)}</div>`;
   try {
@@ -644,6 +647,75 @@ async function renderReports(el, token) {
   } catch (e) {
     if (!stale(token)) $("#reports-list").outerHTML = errorBlock(e.message);
   }
+}
+
+/* --- One report --------------------------------------------------------------------------- */
+function openReport(name) {
+  document.querySelectorAll("#modal-root .overlay:not(.out) [data-close]").forEach(btn => btn.click());
+  if (state.page !== "report") state.reportBack = { page: state.page, id: state.page === "session" ? state.sessionId : "" };
+  return go("report", { report: name });
+}
+
+function reportNote(d) {
+  if (d.state === "stale") {
+    return `<div class="note amber report-note">${icon("alert", "sm")}<div class="grow">This session changed after the report was made,
+      so the report doesn't cover all of it. Make it again before you sign off.</div>
+      <button class="btn sm" data-action="report-remake" data-id="${esc(d.session)}">${icon("refresh", "sm")}Make it again</button></div>`;
+  }
+  if (d.state === "gone") {
+    return `<div class="note report-note">${icon("info", "sm")}<div>This report's session isn't in the ledger this app is using.</div></div>`;
+  }
+  return "";
+}
+
+function reportHead(d) {
+  const back = state.reportBack?.page === "session" ? "Back to the session" : "All reports";
+  const sign = d.session && d.state === "current"
+    ? `<button class="btn ${d.signed ? "" : "primary"}" data-action="report-signoff" data-id="${esc(d.session)}">${icon("pen")}${d.signed ? "Sign off again" : "Sign off"}</button>` : "";
+  return `<button class="btn ghost sm back" data-action="report-back">${icon("chev-l", "sm")}${back}</button>
+    <div class="page-head report-head">
+      <div><h1 class="page-title">${esc(d.title)}</h1>
+        <p class="page-sub">Report made ${esc(d.made)} · <span class="mono">${esc(d.name)}</span></p></div>
+      <div class="head-actions">
+        <button class="btn" data-action="report-pdf" data-name="${esc(d.name)}">${icon("download")}Save as PDF</button>
+        <button class="btn ghost" data-action="report-external" data-name="${esc(d.name)}" title="Open the Markdown file in your default app">${icon("open")}Open file</button>
+        ${sign}
+      </div>
+    </div>`;
+}
+
+async function renderReport(el, token) {
+  const name = state.report;
+  el.innerHTML = `<div class="report-doc card">${'<div class="skel skel-line"></div>'.repeat(10)}</div>`;
+  try {
+    const d = await call("report_preview", name);
+    if (stale(token)) return;
+    const toc = d.sections.length > 1
+      ? `<nav class="report-toc" aria-label="Report sections">${d.sections.map(s =>
+          `<button class="chip" data-action="report-jump" data-target="${esc(s.id)}">${esc(s.title)}</button>`).join("")}</nav>` : "";
+    el.innerHTML = `${reportHead(d)}${reportNote(d)}${toc}
+      ${d.too_big ? `<div class="note amber">${icon("alert", "sm")}This report is very long, so only the start is shown. Open the file to read all of it.</div>` : ""}
+      <article class="report-doc card md rise">${d.html}</article>`;
+  } catch (e) {
+    if (!stale(token)) el.innerHTML = `<button class="btn ghost sm back" data-action="report-back">${icon("chev-l", "sm")}Back</button>${errorBlock(e.message)}`;
+  }
+}
+
+async function saveReportPdf(btn) {
+  try {
+    const r = await withBusy(() => call("save_report_pdf", btn.dataset.name), btn);
+    toast("success", "Saved as PDF", `${r.name} is in the reports folder and opened in your PDF viewer.`,
+      { label: "Show folder", fn: () => call("open_reports_folder").catch(() => {}) });
+  } catch (e) { toast("error", "Couldn't save the PDF", e.message); }
+}
+
+async function remakeReport(btn) {
+  try {
+    const r = await withBusy(() => call("make_report", btn.dataset.id, false), btn);
+    state.sessions = null;
+    toast("success", "Report made again", "It now covers everything in the session.");
+    go("report", { report: r.name });
+  } catch (e) { toast("error", "Couldn't make the report", e.message); }
 }
 
 /* --- Settings ------------------------------------------------------------------------------ */
@@ -775,8 +847,24 @@ document.addEventListener("click", async e => {
   }
   if (a === "make-report") return makeReport(t).catch(() => {});
   if (a === "sign-off") return openSignoff();
-  if (a === "open-report") {
+  if (a === "open-report") return openReport(t.dataset.name);
+  if (a === "report-external") {
     try { await call("open_report", t.dataset.name); } catch (ex) { toast("error", "Couldn't open the report", ex.message); }
+    return;
+  }
+  if (a === "report-back") {
+    const b = state.reportBack || { page: "reports" };
+    return go(b.page, b.id ? { id: b.id } : {});
+  }
+  if (a === "report-jump") {
+    document.getElementById(t.dataset.target)?.scrollIntoView({ behavior: reduceMotion() ? "auto" : "smooth", block: "start" });
+    return;
+  }
+  if (a === "report-pdf") return saveReportPdf(t);
+  if (a === "report-remake") return remakeReport(t);
+  if (a === "report-signoff") {
+    await go("session", { id: t.dataset.id });
+    if (state.session && state.session.id === t.dataset.id) openSignoff();
     return;
   }
   if (a === "open-folder") {
@@ -814,7 +902,8 @@ document.addEventListener("click", async e => {
 
 $$(".nav-item").forEach(b => b.addEventListener("click", () => go(b.dataset.page)));
 
-const pages = { home: renderHome, sessions: renderSessions, session: renderSession, reports: renderReports, settings: renderSettings };
+const pages = { home: renderHome, sessions: renderSessions, session: renderSession, reports: renderReports,
+  report: renderReport, settings: renderSettings };
 
 /* --- start ------------------------------------------------------------------------------------ */
 (async () => {
