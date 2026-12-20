@@ -47,3 +47,12 @@ git_commit = true
 enabled = true
 urls = ["http://timestamp.digicert.com", "http://timestamp.sectigo.com"]
 timeout = 15
+
+[signing]
+# Ed25519-signed entries. Once a key exists (Settings > Turn on signing, or
+# `python -m agent_ledger keygen`), every entry is signed as it's written. The
+# key lives outside this project, encrypted for your Windows account (DPAPI);
+# its public half goes in signing-keys.jsonl in the anchors repo, which is what
+# verify trusts. Override the path with AGENT_LEDGER_SIGNING_KEY.
+enabled = true
+key_path = "~/.agent-ledger/signing-key.json"

@@ -28,6 +28,12 @@ def no_network(monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", guard)
 
 
+@pytest.fixture(autouse=True)
+def no_real_signing_key(tmp_path, monkeypatch):
+    """Never sign with (or create) the real key in ~/.agent-ledger: point every test elsewhere."""
+    monkeypatch.setenv("AGENT_LEDGER_SIGNING_KEY", str(tmp_path / "no-signing-key" / "signing-key.json"))
+
+
 @pytest.fixture
 def cfg(tmp_path) -> Config:
     return make_cfg(tmp_path)

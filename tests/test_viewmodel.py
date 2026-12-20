@@ -25,7 +25,10 @@ def status(**kw) -> Status:
                 last_anchor_at="2026-12-19T10:00:00Z", push=PushStatus("up-to-date", message="up to date"),
                 timestamp_count=1, last_timestamp=dict(seq=10, gen_time="2026-12-19T10:00:05Z",
                                                        tsa_url="http://timestamp.digicert.com", tsa="DigiCert x",
-                                                       trust_words="its certificate chains to R, a root Windows trusts"))
+                                                       trust_words="its certificate chains to R, a root Windows trusts"),
+                signatures_on=True, first_signed_seq=1, signed_count=10, signing_key_trusted=True,
+                signing_key=dict(key_id="k1", public_key="00" * 32, created_at="2026-12-19T09:00:00Z",
+                                 protected="dpapi-user"))
     base.update(kw)
     return Status(**base)
 
@@ -431,3 +434,34 @@ def test_backup_summary_mentions_the_timestamp():
     assert vm.backup_summary(stamped)["text"].endswith("copied it to GitHub. Sectigo timestamped it.")
     missed = result(anchored=True, push_tried=True, pushed=True, timestamp_error="no timestamp authority answered")
     assert "next Back up now tries again" in vm.backup_summary(missed)["text"]
+
+
+# --- signed entries -----------------------------------------------------------------------------
+
+def test_signing_states_and_details():
+    green = vm.home_state(status(), now=NOW)
+    assert {r["label"]: r["value"] for r in green["details"]}["Signed entries"] == \
+        "since #1, by key k1; 10 signatures check out"
+
+    off = vm.home_state(status(signatures_on=False, signing_key=None, signed_count=0, first_signed_seq=None), now=NOW)
+    assert (off["level"], off["title"], off["action"]) == \
+        ("amber", "Entries aren't signed yet", {"id": "signing", "label": "Turn on signing"})
+    assert {r["label"]: r["value"] for r in off["details"]}["Signed entries"] == "off. Turn on signing in Settings"
+    disabled = vm.home_state(status(signatures_on=False, signing_key=None, signing_enabled=False), now=NOW)
+    assert disabled["level"] == "green"
+
+    ready = vm.home_state(status(signatures_on=False, signed_count=0, first_signed_seq=None), now=NOW)
+    assert ready["level"] == "green"
+    assert "the next entry will be the first signed" in {r["label"]: r["value"] for r in ready["details"]}["Signed entries"]
+
+    untrusted = vm.home_state(status(signing_key_trusted=False), now=NOW)
+    assert (untrusted["title"], untrusted["action"]["id"]) == ("Your signing key isn't in the anchors repo", "signing")
+
+    unsigned = vm.home_state(status(signatures_ok=False, signatures_message="1 problem(s) from seq 1 on",
+                                    signature_failures=["seq 9: not signed"]), now=NOW)
+    assert (unsigned["level"], unsigned["title"]) == ("red", "Some entries aren't signed by your key")
+    assert "Something without the key wrote them" in unsigned["message"]
+    forged = vm.home_state(status(signatures_ok=False, signature_failures=["seq 9: the signature doesn't match the entry"]),
+                           now=NOW)
+    assert "don't check out" in forged["message"]
+    assert {r["label"]: r["value"] for r in forged["details"]}["Signature problem"].startswith("seq 9")

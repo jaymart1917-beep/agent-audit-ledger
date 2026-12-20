@@ -178,7 +178,8 @@ async function go(page, params = {}) {
 const stale = token => token !== state.nav;
 
 /* --- Home ---------------------------------------------------------------------------------- */
-const FIX_ICON = { verify: "refresh", push: "cloud", anchor: "anchor", backup: "cloud", protect: "lock", settings: "sliders" };
+const FIX_ICON = { verify: "refresh", push: "cloud", anchor: "anchor", backup: "cloud", protect: "lock", settings: "sliders",
+  signing: "pen" };
 
 function statusCard(s, justVerified = false) {
   const ic = { green: "shield", amber: "alert", red: "octagon" }[s.level];
@@ -306,6 +307,11 @@ async function fix(kind, btn) {
           $("#timestamp-line span").textContent = st.timestamps;
         }
       }
+    } else if (kind === "signing") {
+      const r = await withBusy(() => call("enable_signing"), btn);
+      toast("success", r.created ? "Signing is on" : "Signing key added",
+        `New entries are signed with key ${r.key_id}. Back up now copies its public key to GitHub with your anchors.`);
+      if (state.page === "settings") go("settings");
     } else if (kind === "anchor") {
       const r = await withBusy(() => call("anchor"), btn);
       toast("success", r.written ? "Anchor saved" : "Already anchored",
@@ -746,6 +752,14 @@ async function renderSettings(el, token) {
           <span class="faint">Anchors anything new, gets a trusted timestamp, commits and pushes to GitHub.</span></div>
         ${s.env_override ? `<div class="note amber">${icon("alert", "sm")}The AGENT_LEDGER_ANCHORS environment variable is set, so it overrides this folder.</div>` : ""}
         <p class="faint">Saved in config.local.toml, so the Claude Code hook uses the same folder.</p>
+      </div></section>
+
+    <section class="card setting rise"><h3>Signed entries</h3>
+      <p>Each new entry is signed with a key kept on this PC. Its public half goes in the anchors repo, and checks use that copy.</p>
+      <div class="setting-body">
+        <div class="note" id="signing-line">${icon(s.signing.on ? "pen" : "info", "sm")}<span>${esc(s.signing.text)}</span></div>
+        ${s.signing.can ? `<div class="backup-row"><button class="btn" data-action="fix" data-fix="signing">${icon("pen")}${s.signing.on ? "Add the key to the anchors repo" : "Turn on signing"}</button></div>` : ""}
+        <p class="faint">A program running as you could still read the key. A signature shows an entry was written with this PC's key, not which program wrote it.</p>
       </div></section>
 
     <section class="card setting rise"><h3>Help</h3>

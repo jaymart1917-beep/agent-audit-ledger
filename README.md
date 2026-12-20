@@ -143,6 +143,21 @@ Revocation isn't checked. To check a token with OpenSSL instead, using the TSA's
 openssl ts -verify -in C:\Scripts\ledger-anchors\timestamps\seq-00000042-timestamp.digicert.com.tsr -digest <entry hash of seq 42> -CAfile <TSA root>.pem
 ```
 
+### Signed entries
+
+The chain proves entries weren't edited relative to each other, but anything that can write to `ledger.db` can append new entries that look valid. Signing each entry closes that: once signing is on, every entry's hash is signed with Ed25519 as it's written, using a key kept on this PC. An entry added by anything without the key (a direct SQLite edit, a copied or synced ledger, another program) shows up as unsigned or wrongly signed.
+
+Turn it on with **Turn on signing** in the app (Home or Settings), or `python -m agent_ledger keygen`. That:
+
+- creates the key in `~/.agent-ledger/signing-key.json`, outside this project and outside AppData, with the secret encrypted for your Windows account (DPAPI);
+- adds the public key to `signing-keys.jsonl` in the anchors repo. Checks trust that list, and Back up now commits and pushes it with the anchors.
+
+Signatures go in their own append-only `signatures` table, written in the same transaction as the entry. Triggers refuse to update or delete a signature, or to add one for anything but the newest entry, so old entries can't be signed after the fact. The hash formula and existing entries don't change. Entries from before signing began stay unsigned and are reported as such.
+
+`verify --anchors` (or `--signatures`), Home and every report check that each entry from the first signed one on has a valid signature by a key in the anchors repo. Ed25519 is written with the standard library ([agent_ledger/signing.py](agent_ledger/signing.py)) and passes RFC 8032's test vectors. OpenSSL verifies its signatures and makes byte-identical ones from the same key. Signing adds about 25 ms to each hook call, under 1 ms of it the signature itself. Home remembers how far it has checked (`ledger.db.sigcheck`) so it only verifies new signatures. Any change to a checked row forces a full check, and the CLI always checks everything.
+
+If the key can't be read, the hook still writes the entry, unsigned, rather than lose it, and Home turns red until you look.
+
 ## Capturing Claude Code sessions
 
 `ledger_hook.py` reads the hook's JSON from stdin and appends one entry. It never prints anything, always exits 0, and logs any failure to `errors.log`. Claude Code is never blocked by it.
@@ -302,9 +317,10 @@ The sign-off is appended as its own ledger entry, so it is chained like everythi
 | Command | What it does |
 |---|---|
 | `init` | Create the ledger, or restore dropped triggers |
-| `verify [--anchors]` | Walk the chain. Report the first broken seq, gaps and head. With `--anchors`, also check anchors and timestamps. Exit 1 on any problem |
+| `verify [--anchors] [--signatures]` | Walk the chain. Report the first broken seq, gaps and head. With `--anchors`, also check anchors, timestamps and signatures. Exit 1 on any problem |
 | `anchor [--commit]` | Append the head to the anchors file, and optionally commit it |
 | `timestamp [--url] [--again]` | Get an RFC 3161 trusted timestamp for the newest anchor |
+| `keygen` | Create this PC's Ed25519 signing key and trust its public key in the anchors repo. New entries are signed |
 | `record` | Append one entry by hand (`--payload` or `--payload-file`) |
 | `tail [-n] [--session] [--json]` | Show the newest entries |
 | `sessions` | List sessions |
@@ -313,11 +329,11 @@ The sign-off is appended as its own ledger entry, so it is chained like everythi
 | `signoff --session --reviewer --conclusion` | Record a reviewer's sign-off in the ledger |
 | `export --session \| --since` | Write CSV and JSONL to `exports/` |
 
-Settings live in [config.toml](config.toml), with personal overrides in `config.local.toml` (gitignored). Environment overrides: `AGENT_LEDGER_DB`, `AGENT_LEDGER_ANCHORS`, `AGENT_LEDGER_ERRORS`, `AGENT_LEDGER_LLM_URL`.
+Settings live in [config.toml](config.toml), with personal overrides in `config.local.toml` (gitignored). Environment overrides: `AGENT_LEDGER_DB`, `AGENT_LEDGER_ANCHORS`, `AGENT_LEDGER_ERRORS`, `AGENT_LEDGER_LLM_URL`, `AGENT_LEDGER_SIGNING_KEY`.
 
 ## Tests
 
-258 tests, run with `pytest`. They cover:
+274 tests, run with `pytest`. They cover:
 
 - A clean chain verifies, and the hash formula matches this README.
 - Editing a payload directly in SQLite (triggers dropped first) fails at exactly that seq. So do edits to the payload hash or the actor.
@@ -329,6 +345,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 - The desktop app's logic: status, push status and pushing against a local bare repo, sessions, report and sign-off. A smoke test opens the classic window and checks it loads.
 - The new app's plain-English layer: every status-card state and its priority, session badges, friendly names and times, push-failure explanations, the Recording card, the session timeline (pairing, flags, redaction), the change check behind auto-refresh, Back up now (each step, leftover commits, no GitHub remote, GitHub ahead, a failed push, refusing a public folder), the report preview (the Markdown subset, escaping of anything that looks like HTML, stale reports), and the Python API called with no window, including friendly errors and that reports can only be opened, previewed or saved as PDF from `reports/`.
 - Trusted timestamps: real tokens from DigiCert, Sectigo, FreeTSA and SSL.com (RSA, P-256 and P-384) check out; an edited date, signature or hash fails; the request encoding; a replayed reply with the wrong nonce; failing over to the next authority; Back up now committing the token, and still backing up when no authority answers. No test reaches the network: a guard in `conftest.py` blocks any host but localhost.
+- Signed entries: RFC 8032 vectors; tampered, malleable and wrong-key signatures rejected; the key file encrypted with DPAPI and refused when damaged; the signatures table's triggers; unsigned, unknown-key and edited entries caught; the check cache skipping checked rows but not changes to them; a hook entry signed end to end; Back up now committing the public key. Tests never touch the real key: `conftest.py` points every test at a temporary one.
 - Checking with GitHub: a push from another clone shows as behind after a fetch, and as diverged once this PC also has a new anchor.
 
 The tests never call a real model.
@@ -341,6 +358,7 @@ The tests never call a real model.
 - **Capture depends on the hooks being on.** If hooks are turned off or the settings file is edited, nothing is recorded for that time, and the ledger can't tell. A change to `.claude/settings.json` made while hooks are on does show up as a Write.
 - **Redaction is pattern matching.** It misses secrets it has no pattern for. Token patterns need a non-alphanumeric character before them, so a key glued to other text (`xxxsk-ant-...`) is missed. The SHA-256 kept for long outputs covers the redacted text, so it proves what was stored. It can't prove the raw original.
 - **Controls see only what is recorded.** C3 sees writes made through Claude Code's file tools. A file written by a shell command (`Set-Content`, `>`) is not detected. C5 does not see WebSearch or network calls made inside scripts. C4 is a list of regexes, and an alias or an encoded command gets past it.
+- **A signature says which key, not which program.** The key is encrypted for your Windows account, which keeps it off other accounts, other machines and backups. A program running as you, Claude Code included, can still decrypt it and sign entries. Signing catches entries added without the key; it can't tell the hook from another program that has it. Keys aren't rotated or revoked automatically: a new key is a new line in `signing-keys.jsonl`.
 - **Timestamps prove "no later than", and only if they're kept.** Someone who controls this PC and the GitHub account can delete the timestamps and get fresh ones for a rebuilt log, but those carry today's date. A reviewer has to notice that the timestamps are newer than they should be, or compare with an older copy of the anchors repo. Revocation of a TSA certificate isn't checked.
 - **Order and time.** Async hooks can append a fast tool's PostToolUse before its PreToolUse. C2 pairs by `tool_use_id`, so results are not affected, but the chain order can differ from the real order. `ts` is the time of writing, from the local clock. Trusted timestamps prove when the log reached an anchored state, not when each entry was written, and only as often as Back up now or `timestamp` runs.
 - **Claude Code hooks don't report token usage.** Token counts appear only for LLM calls made through the wrapper.
@@ -367,6 +385,7 @@ agent_ledger/
   verify.py      chain walk and anchor check
   anchor.py      write anchors, commit them in their own repo
   timestamp.py   RFC 3161 timestamps: request, DER parsing, signature and chain checks
+  signing.py     Ed25519 signed entries: the algorithm, the DPAPI-protected key, verification
   mdview.py      Markdown to escaped HTML for the report preview
   hooks.py       Claude Code hook entrypoint
   wrapper.py     session(), record(), traced_chat()

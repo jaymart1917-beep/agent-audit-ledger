@@ -43,6 +43,25 @@ WHEN NEW.seq IS NOT (SELECT COALESCE(MAX(seq), 0) + 1 FROM entries)
 BEGIN SELECT RAISE(ABORT, 'ledger insert must extend the chain head'); END;
 """
 
+# Signatures live in their own append-only table, written in the same transaction as the
+# entry they sign. It is created when the first entry is signed (see signing.py).
+SIG_SCHEMA = """
+CREATE TABLE IF NOT EXISTS signatures (
+    seq    INTEGER PRIMARY KEY,   -- the entry it signs
+    key_id TEXT NOT NULL,         -- first 16 hex of sha256(public key)
+    sig    TEXT NOT NULL          -- Ed25519 over the entry_hash bytes, hex
+);
+CREATE TRIGGER IF NOT EXISTS signatures_no_update BEFORE UPDATE ON signatures
+BEGIN SELECT RAISE(ABORT, 'signatures are append-only: UPDATE is not allowed'); END;
+
+CREATE TRIGGER IF NOT EXISTS signatures_no_delete BEFORE DELETE ON signatures
+BEGIN SELECT RAISE(ABORT, 'signatures are append-only: DELETE is not allowed'); END;
+
+CREATE TRIGGER IF NOT EXISTS signatures_newest_only BEFORE INSERT ON signatures
+WHEN NEW.seq IS NOT (SELECT MAX(seq) FROM entries)
+BEGIN SELECT RAISE(ABORT, 'a signature can only be added for the newest entry, as it is written'); END;
+"""
+
 COLUMNS = ("seq", "ts", "session_id", "agent", "event_type", "actor",
            "payload_json", "payload_sha256", "prev_hash", "entry_hash")
 
@@ -87,25 +106,54 @@ def connect(db_path: Path | str, busy_timeout_ms: int = 3000,
 
 
 TRIGGERS = ("entries_no_update", "entries_no_delete", "entries_chain_insert")
+SIG_TRIGGERS = ("signatures_no_update", "signatures_no_delete", "signatures_newest_only")
+
+
+def has_signatures(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='signatures'").fetchone() is not None
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    if has_signatures(conn):
+        conn.executescript(SIG_SCHEMA)
     conn.execute("INSERT OR IGNORE INTO meta VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
     conn.execute("INSERT OR IGNORE INTO meta VALUES ('created_at', ?)", (utc_now(),))
 
 
 def missing_triggers(conn: sqlite3.Connection) -> list[str]:
     have = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
-    return [t for t in TRIGGERS if t not in have]
+    wanted = TRIGGERS + (SIG_TRIGGERS if has_signatures(conn) else ())
+    return [t for t in wanted if t not in have]
 
 
 class Ledger:
     def __init__(self, db_path: Path | str | None = None, cfg: Config | None = None,
-                 check_same_thread: bool = True):
+                 check_same_thread: bool = True, signer="auto"):
         self.cfg = cfg or load_config()
         self.db_path = Path(db_path) if db_path else self.cfg.db_path
         self.conn = connect(self.db_path, self.cfg.busy_timeout_ms, check_same_thread)
+        self._signer = signer          # "auto": loaded from config on first use (reads never need it)
+        self._signer_error = ""
+        self._sig_table = None
+
+    @property
+    def signer(self):
+        if self._signer == "auto":
+            self._signer = None
+            key = self.cfg.signing_key_path
+            if self.cfg.signing_enabled and key is not None and Path(key).is_file():
+                try:                     # never lose an entry over the key: write it unsigned, and
+                    from .signing import load_signer     # verify reports the unsigned entry
+                    self._signer = load_signer(Path(key))
+                except Exception as e:   # noqa: BLE001
+                    self._signer_error = f"{type(e).__name__}: {e}"
+        return self._signer
+
+    @property
+    def signer_error(self) -> str:
+        self.signer
+        return self._signer_error
 
     def close(self) -> None:
         self.conn.close()
@@ -124,6 +172,10 @@ class Ledger:
         payload_json = canonical_json(stored)
         payload_sha = sha256_hex(payload_json)
         session_id, agent, event_type, actor = (str(x) for x in (session_id, agent, event_type, actor))
+        signer = self.signer
+        if signer is not None and not self._sig_table:
+            self.conn.executescript(SIG_SCHEMA)          # outside the transaction: it commits
+            self._sig_table = True
 
         self.conn.execute("BEGIN IMMEDIATE")
         try:
@@ -135,6 +187,9 @@ class Ledger:
             self.conn.execute(
                 f"INSERT INTO entries ({', '.join(COLUMNS)}) VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (seq, ts, session_id, agent, event_type, actor, payload_json, payload_sha, prev, h))
+            if signer is not None:
+                self.conn.execute("INSERT INTO signatures (seq, key_id, sig) VALUES (?,?,?)",
+                                  (seq, signer.key_id, signer.sign(h)))
             self.conn.execute("COMMIT")
         except BaseException:
             self.conn.execute("ROLLBACK")

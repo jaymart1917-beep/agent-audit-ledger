@@ -163,6 +163,16 @@ def home_state(st: Status, now: datetime | None = None) -> dict:
                  message="A fingerprint saved earlier no longer matches the log, so it was changed or "
                          "rebuilt after that anchor was saved. See Details.",
                  action=dict(id="verify", label="Check again"))
+    elif not st.signatures_ok:
+        unsigned = any(f.endswith(": not signed") for f in st.signature_failures)
+        s = dict(level="red", title="Some entries aren't signed by your key",
+                 message=("Entries have carried this PC's signature since #" + str(st.first_signed_seq)
+                          + ", but " + ("some newer ones have none. Something without the key wrote them, "
+                                        "or the key couldn't be read at the time." if unsigned
+                                        else "some signatures don't check out, or come from a key your "
+                                             "anchors repo doesn't list.")
+                          + " See Details."),
+                 action=dict(id="verify", label="Check again"))
     elif not st.timestamps_ok:
         s = dict(level="red", title="A trusted timestamp doesn't check out",
                  message="A timestamp kept with your anchors no longer matches the log, or its signature "
@@ -213,6 +223,16 @@ def home_state(st: Status, now: datetime | None = None) -> dict:
                          "authority of when the log looked like this, which a rewrite can't fake. Back up now "
                          "gets one.",
                  action=BACKUP)
+    elif st.signing_enabled and st.signing_key is None and not st.signatures_on:
+        s = dict(level="amber", title="Entries aren't signed yet",
+                 message="Your log checks out. Signing each entry with a key kept on this PC shows which "
+                         "entries were written by this recorder, and flags any added some other way.",
+                 action=dict(id="signing", label="Turn on signing"))
+    elif st.signing_key is not None and not st.signing_key_trusted:
+        s = dict(level="amber", title="Your signing key isn't in the anchors repo",
+                 message="Entries are signed with a key whose public half isn't listed with your anchors, "
+                         "so its signatures can't be checked. Turn on signing again to add it.",
+                 action=dict(id="signing", label="Add the key"))
     else:
         backed = ("GitHub has its latest anchor (checked just now)." if st.push.remote_checked
                   else "its latest anchor was pushed to GitHub.")
@@ -255,6 +275,19 @@ def timestamp_line(st: Status) -> str:
     return line
 
 
+def signature_line(st: Status) -> str:
+    if not st.signatures_ok:
+        return "FAILED: " + st.signatures_message
+    key = st.signing_key
+    if not st.signatures_on:
+        if key:
+            return f"key {key['key_id']} is ready; the next entry will be the first signed"
+        return "off. Turn on signing in Settings" if st.signing_enabled else "turned off in config ([signing])"
+    who = f"key {key['key_id']}" if key else "a key this PC doesn't have"
+    return (f"since #{st.first_signed_seq}, by {who}; {plural(st.signed_count, 'signature')} "
+            f"{'checks' if st.signed_count == 1 else 'check'} out")
+
+
 def status_details(st: Status, behind: int) -> list[dict]:
     rows = [
         ("Entries in the log", f"{st.count}"),
@@ -269,11 +302,13 @@ def status_details(st: Status, behind: int) -> list[dict]:
          + (" (checked with GitHub just now)" if st.push.remote_checked
             else " (as this PC last saw it; Check again asks GitHub)")),
         ("Trusted timestamp", timestamp_line(st)),
+        ("Signed entries", signature_line(st)),
         ("Ledger file", str(st.db_path)),
         ("Anchors file", str(st.anchors_path)),
     ]
     rows += [("Problem", p) for p in st.problems[:5]] + [("Anchor problem", f) for f in st.anchor_failures[:5]]
     rows += [("Timestamp problem", f) for f in st.timestamp_failures[:5]]
+    rows += [("Signature problem", f) for f in st.signature_failures[:5]]
     if st.missing_triggers:
         rows.append(("Write protection missing", ", ".join(st.missing_triggers)))
     return [dict(label=k, value=v) for k, v in rows]

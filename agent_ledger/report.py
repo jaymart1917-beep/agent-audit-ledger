@@ -78,6 +78,15 @@ def _timestamp_status(t, last_seq: int) -> str:
             f"{t.latest_check.tsa}; {t.latest_check.trust_words}")
 
 
+def _signature_status(s) -> str:
+    """Ed25519 signatures on entries (see signing.py)."""
+    if not s.enabled:
+        return "entries aren't signed"
+    if not s.ok:
+        return f"FAILED: {s.message}; " + "; ".join(s.failures[:3])
+    return f"OK: {s.message}"
+
+
 def _activity(audits: list[SessionAudit], cfg: dict) -> list[str]:
     lines = ["## Activity summary", ""]
     by_type = Counter(e.event_type for a in audits for e in a.session.activity)
@@ -252,7 +261,8 @@ def _signoff(audits: list[SessionAudit]) -> list[str]:
 
 def build_report(audits: list[SessionAudit], chain: VerifyResult, anchor_check: AnchorCheck | None,
                  anchors_path: Path, controls_cfg: dict, scope: str, title: str,
-                 narrative: str | None = None, narrative_model: str = "", timestamp_check=None) -> str:
+                 narrative: str | None = None, narrative_model: str = "", timestamp_check=None,
+                 signature_check=None) -> str:
     last_seq = max((a.last_activity_seq for a in audits), default=0)
     entry_count = sum(len(a.session.entries) for a in audits)
     activity_count = sum(len(a.session.activity) for a in audits)
@@ -278,6 +288,8 @@ def build_report(audits: list[SessionAudit], chain: VerifyResult, anchor_check: 
         ["Anchor status", text(_anchor_status(anchor_check, anchors_path, last_seq))],
         *([["Trusted timestamp (RFC 3161)", text(_timestamp_status(timestamp_check, last_seq))]]
           if timestamp_check is not None else []),
+        *([["Signed entries (Ed25519)", text(_signature_status(signature_check))]]
+          if signature_check is not None else []),
         ["Controls file", f"{code(Path(controls_cfg['_path']).name)} sha256 {code(controls_sha[:16])}"],
         ["Generated", f"{utc_now()} by agent-audit-ledger {__version__}"],
     ]

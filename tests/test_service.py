@@ -388,3 +388,14 @@ def test_timestamps_off_in_config(ledger, cfg, anchors_repo, monkeypatch):
     fill(ledger, 2)
     r = service.back_up_now(cfg=cfg._replace(timestamp_enabled=False))
     assert r.timestamp is None and r.timestamp_error == "" and r.pushed
+
+
+def test_back_up_now_commits_the_signing_key(ledger, cfg, anchors_repo, monkeypatch, tmp_path):
+    _git_env(monkeypatch)
+    _fake_tsa(monkeypatch, fail=True)
+    cfg = cfg._replace(signing_key_path=tmp_path / "home" / "signing-key.json")
+    service.enable_signing(cfg)
+    fill(ledger, 2)
+    r = service.back_up_now(cfg=cfg)
+    assert r.committed and r.pushed
+    assert "signing-keys.jsonl" in git("ls-files", cwd=anchors_repo).stdout.split()

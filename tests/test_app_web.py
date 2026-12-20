@@ -213,3 +213,13 @@ def test_save_report_pdf_needs_the_window(api):
     name = ok(api.make_report("synthetic-clean-0001", False))["name"]
     r = api.save_report_pdf(name)                        # no window in tests
     assert r["ok"] is False and api.opened == []
+
+
+def test_enable_signing_api(api, tmp_path):
+    before = ok(api.settings())["signing"]
+    assert before["on"] is False and before["can"] is True
+    r = ok(api.enable_signing())
+    assert r["created"] is True and len(r["key_id"]) == 16
+    after = ok(api.settings())["signing"]
+    assert after["on"] is True and after["can"] is False and after["key_id"] == r["key_id"]
+    assert ok(api.home())["state"]["details"]

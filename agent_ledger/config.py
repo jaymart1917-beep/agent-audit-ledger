@@ -23,6 +23,7 @@ DEFAULTS: dict = {
     "redaction": {"redact_emails": True},
     "llm": {"base_url": "http://localhost:1234/v1", "model": "", "timeout": 120, "prompt_suffix": ""},
     "anchor": {"on_session_end": False, "git_commit": True},
+    "signing": {"enabled": True, "key_path": "~/.agent-ledger/signing-key.json"},
     "timestamp": {"enabled": True, "timeout": 15,
                   "urls": ["http://timestamp.digicert.com", "http://timestamp.sectigo.com"]},
 }
@@ -45,6 +46,8 @@ class Config(NamedTuple):   # NamedTuple, not dataclass: dataclasses costs ~30 m
     timestamp_enabled: bool = True
     timestamp_urls: tuple = ("http://timestamp.digicert.com", "http://timestamp.sectigo.com")
     timestamp_timeout: float = 15.0
+    signing_enabled: bool = True
+    signing_key_path: Path | None = None      # None: no key (load_config fills in the real path)
 
 
 def _merge(base: dict, over: dict) -> dict:
@@ -89,4 +92,6 @@ def load_config(root: Path | None = None) -> Config:
         timestamp_enabled=bool(data["timestamp"]["enabled"]),
         timestamp_urls=tuple(str(u) for u in data["timestamp"]["urls"]),
         timestamp_timeout=float(data["timestamp"]["timeout"]),
+        signing_enabled=bool(data["signing"]["enabled"]),
+        signing_key_path=_resolve(os.environ.get("AGENT_LEDGER_SIGNING_KEY") or data["signing"]["key_path"], root),
     )

@@ -42,7 +42,12 @@ def cmd_verify(args) -> int:
             t = verify_timestamps(led.conn, anchors_path)
         else:
             t = None
-    ok = r.ok and (a is None or a.ok) and (t is None or t.ok)
+        if args.anchors or args.signatures:
+            from .signing import trusted_keys, verify_signatures
+            sg = verify_signatures(led.conn, trusted_keys(anchors_path))     # always a full check
+        else:
+            sg = None
+    ok = r.ok and (a is None or a.ok) and (t is None or t.ok) and (sg is None or sg.ok)
     if args.json:
         out = {"ok": ok, "chain_ok": r.ok, "count": r.count, "head_seq": r.head_seq,
                "head_hash": r.head_hash, "first_broken_seq": r.first_broken_seq,
@@ -54,6 +59,10 @@ def cmd_verify(args) -> int:
         if t is not None:
             out["timestamps"] = {"ok": t.ok, "checked": t.count, "failures": t.failures,
                                  "message": t.message, "latest": t.latest}
+        if sg is not None:
+            out["signatures"] = {"ok": sg.ok, "on": sg.enabled, "first_signed_seq": sg.first_signed,
+                                 "signed": sg.signed, "keys": sg.keys, "failures": sg.failures,
+                                 "message": sg.message}
         print(json.dumps(out, indent=2))
         return 0 if ok else 1
 
@@ -78,7 +87,26 @@ def cmd_verify(args) -> int:
         print(f"Timestamps: {'OK' if t.ok else 'FAILED'} - {t.message}")
         for f in t.failures:
             print(f"  {f}")
+    if sg is not None:
+        print(f"Signatures: {'OK' if sg.ok else 'FAILED'} - {sg.message}")
+        for f in sg.failures:
+            print(f"  {f}")
     return 0 if ok else 1
+
+
+def cmd_keygen(args) -> int:
+    """Create this PC's signing key and trust its public key in the anchors repo."""
+    from .service import enable_signing
+    try:
+        r = enable_signing()
+    except (RuntimeError, ValueError, OSError) as e:
+        print(f"Couldn't turn on signing: {e}")
+        return 1
+    print(("Created" if r["created"] else "Reusing") + f" signing key {r['key_id']}: {r['key_file']}")
+    print(f"Public key trusted in: {r['keys_file']}")
+    print("New entries are signed from now on. Commit and push signing-keys.jsonl with the anchors "
+          "(Back up now in the app does it).")
+    return 0
 
 
 def cmd_timestamp(args) -> int:
@@ -325,7 +353,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_init)
 
     s = sub.add_parser("verify", help="walk the hash chain; exit 1 on any problem")
-    s.add_argument("--anchors", action="store_true", help="also check every anchor is still in the chain")
+    s.add_argument("--anchors", action="store_true",
+                   help="also check anchors, trusted timestamps and signatures")
+    s.add_argument("--signatures", action="store_true", help="also check entry signatures")
     s.add_argument("--anchors-file", help="anchors file (default: config)")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_verify)
@@ -335,6 +365,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--commit", action="store_true",
                    help="git commit the anchors file in its repo (never this repo; never pushes)")
     s.set_defaults(func=cmd_anchor)
+
+    s = sub.add_parser("keygen", help="create this PC's Ed25519 signing key; new entries are signed")
+    s.set_defaults(func=cmd_keygen)
 
     s = sub.add_parser("timestamp", help="get an RFC 3161 trusted timestamp for the newest anchor")
     s.add_argument("--anchors-file", help="anchors file (default: config)")

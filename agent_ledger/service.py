@@ -15,6 +15,7 @@ from pathlib import Path
 from .anchor import _git, last_anchor
 from .config import ROOT, Config, load_config
 from .store import Ledger
+from .signing import read_key_info, trusted_keys, verify_signatures
 from .timestamp import verify_timestamps
 from .verify import verify_anchors, verify_chain
 
@@ -62,10 +63,43 @@ class Status:
     timestamp_count: int = 0
     last_timestamp: dict | None = None    # its index line, plus "trust_words"
     timestamps_enabled: bool = True
+    signatures_ok: bool = True
+    signatures_on: bool = False           # some entry has been signed
+    signatures_message: str = ""
+    signature_failures: list = field(default_factory=list)
+    first_signed_seq: int | None = None
+    signed_count: int = 0
+    signing_key: dict | None = None       # this PC's key file (public parts), if there is one
+    signing_key_trusted: bool = False     # its public key is in the anchors repo
+    signing_enabled: bool = True
 
     @property
     def ok(self) -> bool:
-        return self.chain_ok and self.anchors_ok and self.timestamps_ok
+        return self.chain_ok and self.anchors_ok and self.timestamps_ok and self.signatures_ok
+
+
+def sig_cache_path(db_path: Path) -> Path:
+    """Where the app remembers how far signatures were checked (ignored like ledger.db*)."""
+    return Path(db_path).with_name(Path(db_path).name + ".sigcheck")
+
+
+def enable_signing(cfg: Config | None = None) -> dict:
+    """Create this PC's signing key (or reuse it) and trust its public key in the anchors repo.
+    Entries written from now on are signed. Back up now commits signing-keys.jsonl."""
+    from .canonical import utc_now
+    from .signing import add_trusted_key, create_key, keys_path, load_signer
+    cfg = cfg or load_config()
+    if not cfg.signing_enabled:
+        raise RuntimeError("signing is turned off in config.toml ([signing] enabled = false)")
+    if cfg.signing_key_path is None:
+        raise RuntimeError("no signing key path is set")
+    refuse_public_anchors(cfg.anchors_path)
+    now = utc_now()
+    key = Path(cfg.signing_key_path)
+    created = not key.exists()
+    signer = create_key(key, now) if created else load_signer(key)
+    add_trusted_key(cfg.anchors_path, signer, now)
+    return dict(key_id=signer.key_id, created=created, key_file=str(key), keys_file=str(keys_path(cfg.anchors_path)))
 
 
 def anchors_repo(anchors_path: Path) -> Path:
@@ -134,10 +168,13 @@ def get_status(db: Path | str | None = None, cfg: Config | None = None,
     cfg = cfg or load_config()
     anchors_path = Path(anchors_path or cfg.anchors_path)
     last = last_anchor(anchors_path)
+    key_info = read_key_info(cfg.signing_key_path) if cfg.signing_key_path else None
     with _open(db, cfg) as led:
         r = verify_chain(led.conn)
         a = verify_anchors(led.conn, anchors_path)
         t = verify_timestamps(led.conn, anchors_path)
+        keys = trusted_keys(anchors_path)
+        sg = verify_signatures(led.conn, keys, cache_path=sig_cache_path(led.db_path))
         db_path = led.db_path
         first_open = int(last.get("seq") or 0) + 1 if last else 1
         row = led.conn.execute("SELECT ts FROM entries WHERE seq >= ? ORDER BY seq LIMIT 1",
@@ -154,7 +191,11 @@ def get_status(db: Path | str | None = None, cfg: Config | None = None,
         unanchored_since=row[0] if row else None,
         timestamps_ok=t.ok, timestamps_message=t.message, timestamp_failures=list(t.failures),
         timestamp_count=t.count, timestamps_enabled=cfg.timestamp_enabled,
-        last_timestamp=dict(t.latest, trust_words=t.latest_check.trust_words) if t.latest else None)
+        last_timestamp=dict(t.latest, trust_words=t.latest_check.trust_words) if t.latest else None,
+        signatures_ok=sg.ok, signatures_on=sg.enabled, signatures_message=sg.message,
+        signature_failures=list(sg.failures), first_signed_seq=sg.first_signed, signed_count=sg.signed,
+        signing_key=key_info, signing_key_trusted=bool(key_info and key_info["key_id"] in keys),
+        signing_enabled=cfg.signing_enabled)
 
 
 # --- pushing anchors ---------------------------------------------------------
@@ -236,6 +277,7 @@ def write_report(led: Ledger, ids: list[str], scope: str, title: str, path: Path
     chain, audits = audit_sessions(led, ids, controls)
     anchor_check = verify_anchors(led.conn, anchors_path)
     ts_check = verify_timestamps(led.conn, anchors_path)
+    sig_check = verify_signatures(led.conn, trusted_keys(anchors_path))
     text = model = None
     if narrative:
         try:
@@ -243,7 +285,7 @@ def write_report(led: Ledger, ids: list[str], scope: str, title: str, path: Path
         except Exception as e:   # the report must not depend on the LLM
             text, model = f"(Narrative unavailable: {e})", "none"
     md = build_report(audits, chain, anchor_check, anchors_path, controls, scope, title, text, model or "",
-                      timestamp_check=ts_check)
+                      timestamp_check=ts_check, signature_check=sig_check)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(md, encoding="utf-8", newline="\n")
@@ -515,7 +557,8 @@ class BackupResult:
 
 def _anchors_dirty(anchors_path: Path) -> bool:
     p = Path(anchors_path).resolve()
-    r = _git(p.parent, "status", "--porcelain", "--untracked-files=all", "--", p.name, "timestamps")
+    r = _git(p.parent, "status", "--porcelain", "--untracked-files=all", "--", p.name, "timestamps",
+             "signing-keys.jsonl")
     return r.returncode == 0 and bool(r.stdout.strip())
 
 
@@ -550,7 +593,9 @@ def back_up_now(db: Path | str | None = None, cfg: Config | None = None, timeout
     committed = False
     if is_repo and cfg.anchor_git_commit and _anchors_dirty(cfg.anchors_path):
         last = last_anchor(cfg.anchors_path) or {"seq": a["seq"], "entry_hash": ""}
-        commit_anchor(cfg.anchors_path, last, forbidden_repo=ROOT, extra=(ts_dir(cfg.anchors_path),),
+        from .signing import keys_path
+        commit_anchor(cfg.anchors_path, last, forbidden_repo=ROOT,
+                      extra=(ts_dir(cfg.anchors_path), keys_path(cfg.anchors_path)),
                       note=f"timestamped by {host(ts_rec['tsa_url'])}" if ts_rec else "")
         committed = True
     st = push_status(repo)

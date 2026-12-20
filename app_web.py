@@ -335,7 +335,26 @@ class Api:
                     env_override=bool(os.environ.get("AGENT_LEDGER_ANCHORS")), ledger=str(cfg.db_path),
                     local_config=str(ROOT / "config.local.toml"), version=__version__,
                     backup=service.push_status(service.anchors_repo(cfg.anchors_path)).message,
-                    timestamps=self._timestamp_words(cfg))
+                    timestamps=self._timestamp_words(cfg), signing=self._signing_words(cfg))
+
+    @staticmethod
+    def _signing_words(cfg):
+        from agent_ledger.signing import read_key_info, trusted_keys
+        if not cfg.signing_enabled:
+            return dict(on=False, can=False, text="Signing is turned off in config.toml ([signing]).")
+        info = read_key_info(cfg.signing_key_path) if cfg.signing_key_path else None
+        if not info:
+            return dict(on=False, can=True, text="Off. Turn it on to sign every new entry with a key kept on this PC.")
+        trusted = info["key_id"] in trusted_keys(cfg.anchors_path)
+        return dict(on=True, can=not trusted, key_id=info["key_id"],
+                    text=f"On: key {info['key_id']}, made {vm.friendly_when(info['created_at'])}"
+                         + (", locked to your Windows account." if info["protected"] == "dpapi-user" else ".")
+                         + ("" if trusted else " Its public key isn't in the anchors repo yet."))
+
+    @exposed
+    def enable_signing(self):
+        r = service.enable_signing()
+        return dict(key_id=r["key_id"], created=r["created"])
 
     @staticmethod
     def _timestamp_words(cfg):
