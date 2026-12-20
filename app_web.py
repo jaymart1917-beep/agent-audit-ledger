@@ -150,7 +150,17 @@ class Api:
     @exposed
     def session(self, session_id):
         audit, controls = service.audit_one(str(session_id))
-        return vm.session_detail(audit, controls, self._report_info(audit))
+        return dict(vm.session_detail(audit, controls, self._report_info(audit)),
+                    timeline=vm.session_timeline(audit),
+                    last_seq=max((e.seq for e in audit.session.entries), default=0))
+
+    def changes(self, session_id=""):
+        """A cheap fingerprint of everything the pages show, polled every few seconds.
+        Not @exposed on purpose: a failure here must not write to errors.log every poll."""
+        try:
+            return {"ok": True, "data": service.change_stamp(str(session_id or ""))}
+        except Exception:
+            return {"ok": True, "data": {"stamp": "unavailable", "session_last": 0}}
 
     def _report_info(self, audit):
         r = service.report_state(audit)

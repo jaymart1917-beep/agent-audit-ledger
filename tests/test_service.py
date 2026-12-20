@@ -233,3 +233,20 @@ def test_recording_health(ledger, cfg):
     h = service.recording_health(cfg=cfg, settings_files=[])
     assert [r["agent"] for r in h["last"]] == ["claim-verifier", "claude-code"]
     assert h["errors"] == [] and h["hooks"] == [] and h["days"] == 7
+
+
+def test_change_stamp(ledger, cfg):
+    first = service.change_stamp(cfg=cfg)
+    assert first["head"] == 0 and first["session_last"] == 0
+    fill(ledger, 3, session="s1")
+    fill(ledger, 2, session="s2")
+    now = service.change_stamp("s1", cfg=cfg)
+    assert now["head"] == 5 and now["session_last"] == 3 and now["stamp"] != first["stamp"]
+    assert service.change_stamp("s1", cfg=cfg)["stamp"] == now["stamp"]          # nothing new, same stamp
+    cfg.errors_log.write_text("x\n", encoding="utf-8")
+    assert service.change_stamp(cfg=cfg)["stamp"] != now["stamp"]               # a new hook error counts too
+
+
+def test_change_stamp_without_a_ledger(tmp_path):
+    from conftest import make_cfg
+    assert service.change_stamp(cfg=make_cfg(tmp_path / "none"))["head"] == 0

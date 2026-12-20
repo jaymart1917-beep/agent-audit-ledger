@@ -12,7 +12,8 @@ const icon = (id, cls = "") => `<svg class="icon ${cls}" aria-hidden="true"><use
 const plural = (n, w, many) => `${n} ${n === 1 ? w : (many || w + "s")}`;
 
 const state = { page: "home", sessionId: null, filter: "all", query: "", boot: {}, home: null,
-                sessions: null, session: null, busy: 0, nav: 0 };
+                sessions: null, session: null, busy: 0, nav: 0,
+                tl: { id: null, filter: "all", query: "", shown: 150 } };
 
 /* --- talking to Python ----------------------------------------------------------- */
 function apiReady() {
@@ -306,7 +307,12 @@ async function refreshHomeQuietly() {
     const d = await call("home");
     state.home = d;
     updateChrome(d);
-    if (state.page === "home") { $("#page").innerHTML = $("#page .page-head").outerHTML + homeBody(d, false); stagger($("#page")); }
+    if (state.page === "home" && $("#page .page-head")) {
+      const wasOpen = $("#page .status .expander-btn")?.getAttribute("aria-expanded") === "true";
+      $("#page").innerHTML = $("#page .page-head").outerHTML + homeBody(d, false);
+      $$("#page .rise").forEach(e => e.classList.remove("rise"));     // a quiet refresh doesn't animate
+      if (wasOpen) { const b = $("#page .status .expander-btn"); b.setAttribute("aria-expanded", "true"); b.nextElementSibling.classList.add("open"); }
+    }
   } catch (e) { /* the next navigation shows the error */ }
 }
 
@@ -383,6 +389,80 @@ function checkRow(c) {
   </div>`;
 }
 
+/* --- Session timeline ------------------------------------------------------------------- */
+const TL_PAGE = 150;
+const TL_FILTERS = [["all", "All"], ["prompt", "Your requests"], ["command", "Commands"], ["file", "Files"],
+                    ["web", "Websites"], ["problems", "Problems"]];
+const TL_ICON = { prompt: "pen", command: "terminal", file: "file", read: "search", web: "cloud", agent: "stack",
+                  model: "sparkle", session: "clock", reply: "book", review: "shield", other: "bolt" };
+const isProblem = i => i.flags.length || (i.outcome && i.outcome.state !== "ok");
+
+function tlMatches(i) {
+  const f = state.tl.filter;
+  if (f === "problems" ? !isProblem(i) : f !== "all" && i.kind !== f) return false;
+  const q = state.tl.query.trim().toLowerCase();
+  return !q || `${i.title} ${i.detail} ${i.flags.join(" ")} ${(i.outcome || {}).error || ""}`.toLowerCase().includes(q);
+}
+
+function tlChips(items) {
+  const n = k => k === "all" ? items.length : items.filter(i => k === "problems" ? isProblem(i) : i.kind === k).length;
+  return TL_FILTERS.filter(([k]) => k === "all" || n(k)).map(([k, label]) =>
+    `<button class="chip" data-action="tl-filter" data-filter="${k}" aria-pressed="${state.tl.filter === k}">${label} <span class="faint">${n(k)}</span></button>`).join("");
+}
+
+function tlItem(i) {
+  const o = i.outcome;
+  const pill = !o ? "" : o.state === "ok" ? `<span class="tl-took">${esc(o.text)}</span>`
+    : `<span class="badge ${o.state === "failed" ? "red" : "amber"}">${esc(o.text)}</span>`;
+  const flags = i.flags.map(f => `<span class="badge amber">${esc(f)}</span>`).join("");
+  return `<div class="tl-item ${i.flags.length ? "flagged" : ""}" data-action="tl-toggle" role="button" tabindex="0" aria-expanded="false">
+    <div class="tl-time">${esc(i.time)}</div>
+    <div class="tl-dot k-${esc(i.kind)}">${icon(TL_ICON[i.kind] || "bolt", "sm")}</div>
+    <div class="tl-main">
+      <div class="tl-head"><span class="tl-title">${esc(i.title)}</span>${pill}${flags}</div>
+      ${i.detail ? `<div class="tl-detail ${i.mono ? "mono" : ""}">${esc(i.detail)}</div>` : ""}
+      ${o && o.error ? `<div class="tl-error">${esc(o.error)}</div>` : ""}
+      <div class="tl-extra">Log ${i.seqs.length > 1 ? "entries" : "entry"} ${i.seqs.map(q => "#" + q).join(", ")}</div>
+    </div>
+  </div>`;
+}
+
+function timelineRows(items) {
+  const shown = items.filter(tlMatches);
+  if (!shown.length) return `<div class="tl-empty muted">Nothing matches. Try another filter or search.</div>`;
+  let day = null;
+  const html = shown.slice(0, state.tl.shown).map(i => {
+    const head = i.day !== day ? `<div class="tl-day">${esc(i.day)}</div>` : "";
+    day = i.day;
+    return head + tlItem(i);
+  }).join("");
+  const more = shown.length - state.tl.shown;
+  return html + (more > 0 ? `<button class="btn tl-more-btn" data-action="tl-more">Show ${Math.min(more, TL_PAGE)} more of ${more}</button>` : "");
+}
+
+function timelineSection(d) {
+  if (!d.timeline || !d.timeline.length) return "";
+  return `<h2 class="section-title">What happened <span class="muted">${plural(d.timeline.length, "event")}</span></h2>
+    <div class="toolbar tl-tools"><label class="search">${icon("search", "sm")}<input id="tl-search" placeholder="Search this session" value="${esc(state.tl.query)}" aria-label="Search this session"></label>
+      <div class="chips" id="tl-chips">${tlChips(d.timeline)}</div></div>
+    <div class="card timeline rise" id="timeline">${timelineRows(d.timeline)}</div>`;
+}
+
+function redrawTimeline() {
+  const d = state.session;
+  if (!d || !$("#timeline")) return;
+  $("#timeline").innerHTML = timelineRows(d.timeline);
+  $("#tl-chips").innerHTML = tlChips(d.timeline);
+}
+
+function wireTimeline() {
+  let t;
+  $("#tl-search")?.addEventListener("input", e => {
+    clearTimeout(t);
+    t = setTimeout(() => { state.tl.query = e.target.value; state.tl.shown = TL_PAGE; redrawTimeline(); }, 120);
+  });
+}
+
 function sessionBody(d) {
   const look = agentLook(d.name);
   const history = d.signoffs.length ? `<h2 class="section-title">Sign-offs</h2><div class="history">
@@ -404,6 +484,7 @@ function sessionBody(d) {
     <div class="tiles">${d.summary.map(s => `<div class="card tile rise"><div class="tile-num">${esc(s.value)}</div><div class="tile-label">${esc(s.label)}</div></div>`).join("")}</div>
     <h2 class="section-title">Checks <span class="muted">${d.passed} of ${d.total} passed</span></h2>
     <div class="card checks rise">${d.checks.map(checkRow).join("")}</div>
+    ${timelineSection(d)}
     ${history}
     <button class="expander-btn" data-action="toggle" aria-expanded="false">Technical details ${icon("chev-d", "sm")}</button>
     <div class="expander"><div><dl class="details-grid">
@@ -422,8 +503,10 @@ async function renderSession(el, token) {
   try {
     const d = await call("session", state.sessionId);
     if (stale(token)) return;
+    if (state.tl.id !== d.id) state.tl = { id: d.id, filter: "all", query: "", shown: TL_PAGE };
     state.session = d;
     el.innerHTML = sessionBody(d);
+    wireTimeline();
     stagger(el);
   } catch (e) {
     if (!stale(token)) el.innerHTML = errorBlock(e.message);
@@ -436,6 +519,7 @@ async function reloadSession() {
   if (state.page === "session") {
     const keep = $("#narrative")?.checked;
     $("#page").innerHTML = sessionBody(d);
+    wireTimeline();
     if (keep) $("#narrative").checked = true;
   }
   return d;
@@ -647,6 +731,19 @@ document.addEventListener("click", async e => {
     t.nextElementSibling.classList.toggle("open", open);
     return;
   }
+  if (a === "tl-toggle") {
+    if (window.getSelection()?.toString()) return;          // selecting text, not toggling
+    const open = t.getAttribute("aria-expanded") !== "true";
+    t.setAttribute("aria-expanded", open);
+    t.classList.toggle("open", open);
+    return;
+  }
+  if (a === "tl-filter") { state.tl.filter = t.dataset.filter; state.tl.shown = TL_PAGE; redrawTimeline(); return; }
+  if (a === "tl-more") { state.tl.shown += TL_PAGE; redrawTimeline(); return; }
+  if (a === "reload-session") {
+    $(".new-pill")?.remove();
+    return withBusy(() => reloadSession()).catch(e => toast("error", "Couldn't refresh", e.message));
+  }
   if (a === "toggle-check") {
     const row = t.closest(".check");
     const open = !row.classList.contains("open");
@@ -723,3 +820,56 @@ const pages = { home: renderHome, sessions: renderSessions, session: renderSessi
 })();
 
 window.App = { go, state, showWelcome, openSignoff, fix };   // used by the screenshot script
+
+
+/* --- Auto-refresh: notice new activity while the app is open -------------------------------- */
+const POLL_MS = 4000, MIN_REFRESH_MS = 8000;
+const live = { stamp: null, lastRefresh: 0, running: false };
+
+function quietMoment() {
+  return !document.hidden && !state.busy && !$("#modal-root").children.length && !$("#welcome-root").children.length;
+}
+
+async function refreshSessionsQuietly() {
+  const list = await call("sessions");
+  state.sessions = list;
+  if (state.page !== "sessions" || !$("#sessions-list")) return;
+  $("#chips").innerHTML = chips();
+  $("#sessions-list").innerHTML = sessionsGrid();
+  $$("#sessions-list .rise").forEach(e => e.classList.remove("rise"));
+}
+
+function showNewActivityPill() {
+  if ($(".new-pill") || !$("#page .session-head")) return;
+  $("#page").insertAdjacentHTML("afterbegin", `<div class="new-pill" role="status">${icon("bolt", "sm")}
+    New activity in this session <button class="link" data-action="reload-session">Show it</button></div>`);
+}
+
+async function poll() {
+  if (live.running || !quietMoment()) return;
+  live.running = true;
+  try {
+    const onSession = state.page === "session" && state.session;
+    const c = await call("changes", onSession ? state.session.id : "");
+    if (live.stamp === null) { live.stamp = c.stamp; return; }
+    if (c.stamp === live.stamp || Date.now() - live.lastRefresh < MIN_REFRESH_MS || !quietMoment()) return;
+    live.stamp = c.stamp;
+    live.lastRefresh = Date.now();
+    await refreshHomeQuietly();                    // also updates the sidebar count and health dot
+    if (state.page === "sessions") await refreshSessionsQuietly();
+    else state.sessions = null;                    // reload on the next visit
+    if (onSession && state.page === "session" && c.session_last > state.session.last_seq) showNewActivityPill();
+  } catch (e) {
+    /* a failed check just waits for the next one */
+  } finally {
+    live.running = false;
+  }
+}
+
+setInterval(poll, POLL_MS);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+window.addEventListener("focus", poll);
+document.addEventListener("keydown", e => {
+  const t = e.target.closest && e.target.closest('[data-action="tl-toggle"]');
+  if (t && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); t.click(); }
+});

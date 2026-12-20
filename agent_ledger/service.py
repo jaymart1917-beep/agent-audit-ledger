@@ -423,3 +423,32 @@ def recording_health(db: Path | str | None = None, cfg: Config | None = None, da
         last = [dict(agent=a, ts=ts, session=sid) for a, ts, sid in led.conn.execute(q, NOT_ACTIVITY)]
     return dict(last=last, errors=recent_errors(cfg.errors_log, now - timedelta(days=days)), days=days,
                 hooks=hooks_found(settings_files), errors_log=str(cfg.errors_log))
+
+
+# --- auto-refresh: has anything changed? ---------------------------------------------
+
+def change_stamp(session_id: str = "", cfg: Config | None = None) -> dict:
+    """A cheap fingerprint of the ledger head, the anchors file and the errors log, read
+    without taking any lock (read-only SQLite). session_last is the newest seq in one session."""
+    import sqlite3
+    from urllib.parse import quote
+    cfg = cfg or load_config()
+    head = count = last = 0
+    if Path(cfg.db_path).is_file():
+        uri = "file:" + quote(Path(cfg.db_path).resolve().as_posix(), safe="/:") + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=1)
+        try:
+            head, count = con.execute("SELECT COALESCE(MAX(seq), 0), COUNT(*) FROM entries").fetchone()
+            if session_id:
+                last = con.execute("SELECT COALESCE(MAX(seq), 0) FROM entries WHERE session_id = ?",
+                                   (session_id,)).fetchone()[0]
+        finally:
+            con.close()
+
+    def size(path) -> int:
+        try:
+            return Path(path).stat().st_size
+        except OSError:
+            return -1
+    stamp = f"{head}:{count}:{size(cfg.anchors_path)}:{size(cfg.errors_log)}"
+    return dict(stamp=stamp, head=head, session_last=last)

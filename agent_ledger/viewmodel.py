@@ -6,6 +6,7 @@ friendly text. No UI code here, so all of it is tested directly.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 
 from .controls import EXCEPTION
@@ -86,19 +87,22 @@ def friendly_when(ts: str | None, now: datetime | None = None) -> str:
         local = parse_ts(ts).astimezone()
     except ValueError:
         return ts
+    return f"{day_label(local, now)}, {clock(local)}"
+
+
+def day_label(local: datetime, now: datetime | None = None) -> str:
+    """'Today', 'Yesterday', a weekday, 'Dec 3' or 'Dec 3, 2025' for a local datetime."""
     now = (now or datetime.now(timezone.utc)).astimezone(local.tzinfo)
     days = (now.date() - local.date()).days
     if days == 0:
-        day = "Today"
-    elif days == 1:
-        day = "Yesterday"
-    elif 1 < days < 7:
-        day = local.strftime("%A")
-    elif local.year == now.year:
-        day = f"{local.strftime('%b')} {local.day}"
-    else:
-        day = f"{local.strftime('%b')} {local.day}, {local.year}"
-    return f"{day}, {clock(local)}"
+        return "Today"
+    if days == 1:
+        return "Yesterday"
+    if 1 < days < 7:
+        return local.strftime("%A")
+    if local.year == now.year:
+        return f"{local.strftime('%b')} {local.day}"
+    return f"{local.strftime('%b')} {local.day}, {local.year}"
 
 
 def duration_text(first: str | None, last: str | None) -> str:
@@ -391,3 +395,151 @@ def recording_card(h: dict, now: datetime | None = None) -> dict:
         message = f"Claude Code activity is being written to the log. Last entry {friendly_when(cc['ts'], now)}."
     return dict(level=level, title=title, message=message, rows=rows, errors=len(errors),
                 action=dict(id="errors", label="Open errors.log") if errors else None)
+
+
+# --- the session timeline: what happened, in order ------------------------------------------
+
+DETAIL_MAX = 2000
+SESSION_SOURCES = {"startup": "New session", "resume": "Resumed", "clear": "After clearing the chat",
+                   "compact": "After compacting the chat"}
+TOOL_WORDS = {   # tool name -> (kind, title, input keys to show, in order)
+    "Bash": ("command", "Ran a command", ("command",)),
+    "PowerShell": ("command", "Ran a command", ("command",)),
+    "Write": ("file", "Wrote a file", ("file_path",)),
+    "Edit": ("file", "Edited a file", ("file_path",)),
+    "MultiEdit": ("file", "Edited a file", ("file_path",)),
+    "NotebookEdit": ("file", "Edited a notebook", ("notebook_path",)),
+    "Read": ("read", "Read a file", ("file_path",)),
+    "Glob": ("read", "Looked for files", ("pattern", "path")),
+    "Grep": ("read", "Searched in files", ("pattern", "path")),
+    "WebFetch": ("web", "Opened a web page", ("url",)),
+    "WebSearch": ("web", "Searched the web", ("query",)),
+    "Agent": ("agent", "Started a helper agent", ("description", "prompt")),
+    "Task": ("agent", "Started a helper agent", ("description", "prompt")),
+}
+
+
+def text_of(v) -> str:
+    """A stored value as display text. Long values were stored as {preview, sha256, length}."""
+    if isinstance(v, dict) and "preview" in v:
+        return f"{v.get('preview', '')}..."
+    if isinstance(v, str):
+        return v
+    if v is None:
+        return ""
+    return json.dumps(v, ensure_ascii=False, sort_keys=True)
+
+
+def clean(v, limit: int = DETAIL_MAX) -> str:
+    """Redact again before showing (C6 exists because stored text can still hold a secret)."""
+    from .redact import redact_text
+    t = redact_text(text_of(v).strip())[0]
+    return t if len(t) <= limit else t[:limit] + "..."
+
+
+def tool_words(name: str, inp: dict) -> tuple[str, str, str]:
+    if name in TOOL_WORDS:
+        kind, title, keys = TOOL_WORDS[name]
+        parts = [text_of(inp.get(k)) for k in keys if inp.get(k)]
+        return kind, title, "  ".join(parts[:1] if kind != "read" else parts)
+    if name.startswith("mcp__"):
+        bits = name.split("__")
+        server = bits[1].replace("_", " ").replace("-", " ") if len(bits) > 1 else "connector"
+        tool = bits[-1].replace("_", " ") if len(bits) > 2 else name
+        return "other", f"Used {tool} ({server})", ""
+    url = next((text_of(v) for k, v in inp.items() if k.lower().endswith("url") and v), "")
+    return ("web" if url else "other"), f"Used {name or 'a tool'}", url
+
+
+def session_timeline(audit, now: datetime | None = None) -> list[dict]:
+    """Every event in the session, oldest first, in plain words. Tool calls are one item
+    (start + result), and items an exception points at carry that check's title."""
+    from .controls import FAIL, POST, PRE
+    s = audit.session
+    flagged: dict[int, list[str]] = {}
+    for r in audit.results:
+        if r.result == EXCEPTION:
+            title = CHECKS.get(r.id, {}).get("bad", r.name)
+            for f in r.exceptions:
+                for q in f.seqs:
+                    if title not in flagged.setdefault(q, []):
+                        flagged[q].append(title)
+    by_seq = {e.seq: e for e in s.entries}
+    calls = {}
+    for tc in s.tool_calls:
+        for q in tc.seqs:
+            calls[q] = tc
+
+    items, done = [], set()
+    for e in s.entries:
+        if e.seq in done:
+            continue
+        p = s.payloads.get(e.seq, {})
+        item = dict(seq=e.seq, seqs=[e.seq], ts=e.ts, kind="other", title="", detail="", mono=False,
+                    outcome=None)
+        tc = calls.get(e.seq)
+        if tc is not None and (e.event_type in (PRE, POST, FAIL) or e.event_type == "tool_call"):
+            done.update(tc.seqs)
+            first = by_seq[min(tc.seqs)]
+            kind, title, detail = tool_words(tc.name, tc.input)
+            item.update(seq=first.seq, seqs=tc.seqs, ts=first.ts, kind=kind, title=title,
+                        detail=clean(detail), mono=kind in ("command", "file", "read", "web"))
+            post = s.payloads.get(tc.post_seq, {}) if tc.post_seq else {}
+            ms = post.get("duration_ms") if isinstance(post.get("duration_ms"), (int, float)) else None
+            took = (f"{ms / 1000:.1f} s" if ms >= 1000 else f"{int(ms)} ms") if ms is not None else ""
+            if tc.outcome == "completed":
+                item["outcome"] = dict(state="ok", text=took or "Done")
+            elif tc.outcome == "failed":
+                err = post.get("error") or post.get("message") or ("Stopped by you" if post.get("is_interrupt") else "")
+                item["outcome"] = dict(state="failed", text="Failed", error=clean(err, 400))
+            elif tc.outcome == "missing":
+                item["outcome"] = dict(state="missing", text="No result recorded")
+            else:
+                item["outcome"] = dict(state="missing", text="Result without a start")
+        elif e.event_type == "UserPromptSubmit":
+            item.update(kind="prompt", title="You asked", detail=clean(p.get("prompt")))
+        elif e.event_type == "SessionStart":
+            src = str(p.get("source") or "")
+            item.update(kind="session", title="Session started", detail=SESSION_SOURCES.get(src, src))
+        elif e.event_type == "session_start":
+            item.update(kind="session", title="Session started", detail="")
+        elif e.event_type == "session_end":
+            st = text_of(p.get("status"))
+            item.update(kind="session", title="Session ended", detail="" if st in ("", "ok") else clean(st, 200))
+            if p.get("error"):
+                item["outcome"] = dict(state="failed", text="Ended with an error", error=clean(p.get("error"), 400))
+        elif e.event_type == "SessionEnd":
+            item.update(kind="session", title="Session ended", detail=clean(p.get("reason"), 200))
+        elif e.event_type == "Stop":
+            item.update(kind="reply", title="Finished replying", detail=clean(p.get("last_assistant_message"), 600))
+        elif e.event_type == "llm_call":
+            usage = p.get("usage") if isinstance(p.get("usage"), dict) else {}
+            tok = usage.get("total_tokens") or ((usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0))
+            bits = [text_of(p.get("model"))] + ([f"{tok} tokens"] if tok else []) + \
+                   ([f"{int(p['latency_ms'])} ms"] if isinstance(p.get("latency_ms"), (int, float)) else [])
+            item.update(kind="model", title="Asked an AI model", detail=clean(" · ".join(b for b in bits if b)))
+            if p.get("error") or p.get("status") == "error":
+                item["outcome"] = dict(state="failed", text="Failed", error=clean(p.get("error"), 400))
+        elif e.event_type == "command":
+            item.update(kind="command", title="Ran a command", detail=clean(p.get("command")), mono=True)
+        elif e.event_type == "file_write":
+            item.update(kind="file", title="Wrote a file", detail=clean(p.get("path")), mono=True)
+        elif e.event_type == "http_request":
+            item.update(kind="web", title="Contacted a website",
+                        detail=clean(f"{text_of(p.get('method'))} {text_of(p.get('url'))}".strip()), mono=True)
+        elif e.event_type == "signoff":
+            item.update(kind="review", title="Signed off",
+                        detail=clean(f"{p.get('conclusion_label') or p.get('conclusion', '')} by {p.get('reviewer', '')}", 300))
+        elif e.event_type in ("correction_note", "note"):
+            item.update(kind="review", title="Note added", detail=clean(p.get("note") or p.get("text") or p, 600))
+        else:
+            item.update(title=e.event_type.replace("_", " ").capitalize(), detail="")
+        item["flags"] = sorted({t for q in item["seqs"] for t in flagged.get(q, [])})
+        try:
+            local = parse_ts(item["ts"]).astimezone()
+            item["time"], item["day"] = clock(local), day_label(local, now)
+        except ValueError:
+            item["time"], item["day"] = "", ""
+        items.append(item)
+    items.sort(key=lambda i: i["seq"])
+    return items

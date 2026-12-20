@@ -294,3 +294,69 @@ def test_recording_card_states():
     fresh = vm.recording_card(health(last=[]), now=NOW)
     assert (fresh["level"], fresh["title"]) == ("info", "Nothing recorded from Claude Code yet")
     assert vm.stage_words("wrapper.llm_call") == "recording from one of your Python agents"
+
+
+# --- session timeline ---------------------------------------------------------------------------
+
+def test_timeline_on_synthetic_session(synthetic):
+    audit, _ = service.audit_one("synthetic-exceptions-0002", cfg=synthetic)
+    items = vm.session_timeline(audit)
+    by_title = {}
+    for i in items:
+        by_title.setdefault(i["title"], []).append(i)
+    assert [i["title"] for i in items][:2] == ["Session started", "You asked"]
+    assert items[-1]["title"] == "Session ended" and items[-1]["detail"] == "prompt_input_exit"
+    assert [i["seq"] for i in items] == sorted(i["seq"] for i in items)
+
+    rm = next(i for i in by_title["Ran a command"] if "Remove-Item" in i["detail"])
+    assert len(rm["seqs"]) == 2 and rm["mono"] and rm["kind"] == "command"            # start + result, one item
+    assert rm["flags"] == ["Ran commands that can delete data or history"]
+    assert rm["outcome"] == {"state": "ok", "text": "120 ms"}
+    failed = next(i for i in by_title["Ran a command"] if i["detail"] == "npm test")
+    assert failed["outcome"]["state"] == "failed" and failed["flags"] == []
+    missing = next(i for i in by_title["Ran a command"] if "deploy.py" in i["detail"])
+    assert missing["outcome"]["text"] == "No result recorded"
+    assert missing["flags"] == ["Some actions have no recorded result"]
+    assert by_title["Wrote a file"][0]["flags"] == ["Wrote files outside its folder"]
+    assert by_title["Opened a web page"][0]["kind"] == "web"
+    assert all(i["day"] == "Today" and i["time"].endswith(("AM", "PM")) for i in items)
+    # every log entry of the session appears exactly once
+    assert sorted(q for i in items for q in i["seqs"]) == [e.seq for e in audit.session.entries]
+
+
+def test_timeline_wrapper_session(synthetic):
+    audit, _ = service.audit_one("synthetic-claimcheck-0003", cfg=synthetic)
+    items = vm.session_timeline(audit)
+    assert [i["title"] for i in items][0] == "Session started" and items[-1]["title"] == "Session ended"
+    llm = [i for i in items if i["kind"] == "model"]
+    assert len(llm) == 3 and "tokens" in llm[0]["detail"] and llm[0]["title"] == "Asked an AI model"
+    assert any(i["title"] == "Contacted a website" and i["flags"] for i in items)
+
+
+def test_timeline_redacts_and_words(ledger, cfg):
+    key = "sk-" + "ant-" + "a1B2c3D4" * 5                  # built at runtime: no real-looking key in the repo
+    sid = "t-1"
+    ledger.append(sid, "claude-code", "UserPromptSubmit", "user", {"prompt": f"use {key} please"})
+    ledger.append(sid, "claude-code", "PreToolUse", "claude",
+                  {"tool_name": "mcp__claude-in-chrome__navigate", "tool_use_id": "a", "tool_input": {"url": "https://x.test"}})
+    ledger.append(sid, "claude-code", "PostToolUseFailure", "claude",
+                  {"tool_name": "mcp__claude-in-chrome__navigate", "tool_use_id": "a", "error": "page refused", "duration_ms": 1500})
+    ledger.append(sid, "claude-code", "PreToolUse", "claude",
+                  {"tool_name": "Grep", "tool_use_id": "b", "tool_input": {"pattern": "TODO", "path": "src"}})
+    audit, _ = service.audit_one(sid, cfg=cfg)
+    items = vm.session_timeline(audit)
+    assert key not in items[0]["detail"] and "please" in items[0]["detail"]
+    nav = items[1]
+    assert nav["title"] == "Used navigate (claude in chrome)" and nav["outcome"]["error"] == "page refused"
+    assert items[2]["title"] == "Searched in files" and items[2]["detail"] == "TODO  src"
+    assert items[2]["outcome"]["state"] == "missing"
+
+
+def test_text_of_truncated_values():
+    assert vm.text_of({"preview": "abc", "sha256": "0" * 64, "length": 9000, "truncated": True}) == "abc..."
+    assert vm.text_of(None) == "" and vm.text_of(["a"]) == '["a"]'
+    assert len(vm.clean("x" * 5000)) == vm.DETAIL_MAX + 3
+    # stored text that still holds a secret (what C6 looks for) is redacted again before display
+    key = "sk-" + "ant-" + "Zz9Yy8Xx" * 4
+    shown = vm.clean({"preview": f"token {key} end", "truncated": True})
+    assert key not in shown and "[REDACTED:anthropic_key]" in shown

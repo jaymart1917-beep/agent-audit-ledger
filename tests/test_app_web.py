@@ -147,3 +147,13 @@ def test_open_errors_log_and_recording_errors(api, tmp_path):
 def test_anchors_terminal_needs_the_folder(api):
     r = api.open_anchors_terminal()
     assert r["ok"] is False and "Settings" in r["error"]
+
+
+def test_session_has_timeline_and_changes(api, tmp_path, monkeypatch):
+    d = ok(api.session("synthetic-exceptions-0002"))
+    assert d["timeline"][0]["title"] == "Session started" and d["last_seq"] >= d["timeline"][-1]["seq"]
+    c = ok(api.changes("synthetic-exceptions-0002"))
+    assert c["session_last"] == d["last_seq"] and c["stamp"].count(":") == 3
+    monkeypatch.setattr(app_web.service, "change_stamp", lambda *a: 1 / 0)
+    assert ok(api.changes()) == {"stamp": "unavailable", "session_last": 0}
+    assert not (tmp_path / "errors.log").exists()          # polling failures never spam errors.log
