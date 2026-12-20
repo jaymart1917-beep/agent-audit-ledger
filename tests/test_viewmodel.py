@@ -64,11 +64,11 @@ def test_duration_text():
 
 @pytest.mark.parametrize("kw, level, action, title", [
     ({}, "green", "verify", "Everything checks out"),
-    ({"push": PushStatus("ahead", 3, "origin/main", "3 commit(s) not pushed")}, "amber", "push", "Anchors not pushed yet"),
+    ({"push": PushStatus("ahead", 3, "origin/main", "3 commit(s) not pushed")}, "amber", "backup", "Anchors not pushed yet"),
     ({"push": PushStatus("no-upstream")}, "amber", "settings", "Anchors aren't backed up off this PC"),
     ({"chain_ok": False, "first_broken_seq": 4}, "red", "verify", "Something changed in the log"),
     ({"anchors_ok": False, "anchor_failures": ["seq 5 mismatch"]}, "red", "verify", "The log doesn't match its anchors"),
-    ({"anchors_ok": False, "last_anchor_seq": None}, "amber", "anchor", "No anchors saved yet"),
+    ({"anchors_ok": False, "last_anchor_seq": None}, "amber", "backup", "No anchors saved yet"),
     ({"missing_triggers": ["entries_no_update"]}, "amber", "protect", "Write protection is off"),
 ])
 def test_home_state(kw, level, action, title):
@@ -224,7 +224,7 @@ NOW = datetime(2026, 12, 19, 18, 0, tzinfo=timezone.utc)
 
 def test_unanchored_entries_turn_amber_after_an_hour():
     old = vm.home_state(status(head_seq=14, unanchored_since="2026-12-19T16:30:00Z"), now=NOW)
-    assert (old["level"], old["action"]["id"], old["title"]) == ("amber", "anchor", "New activity isn't anchored yet")
+    assert (old["level"], old["action"]["id"], old["title"]) == ("amber", "backup", "New activity isn't anchored yet")
     assert old["message"].startswith("4 entries since ") and "deleted from the end" in old["message"]
     one = vm.home_state(status(head_seq=11, unanchored_since="2026-12-19T16:30:00Z"), now=NOW)
     assert "1 entry since" in one["message"] and "isn't covered" in one["message"]
@@ -360,3 +360,38 @@ def test_text_of_truncated_values():
     key = "sk-" + "ant-" + "Zz9Yy8Xx" * 4
     shown = vm.clean({"preview": f"token {key} end", "truncated": True})
     assert key not in shown and "[REDACTED:anthropic_key]" in shown
+
+
+# --- Back up now -------------------------------------------------------------------------------
+
+def test_backup_actions_and_reminder():
+    fresh = vm.home_state(status(push=PushStatus("ahead", 2, oldest_unpushed="2026-12-19T15:00:00Z")), now=NOW)
+    assert (fresh["title"], fresh["action"]) == ("Anchors not pushed yet", {"id": "backup", "label": "Back up now"})
+    assert "Back up now so there's a copy" in fresh["message"]
+    old = vm.home_state(status(push=PushStatus("ahead", 1, oldest_unpushed="2026-12-14T09:00:00Z")), now=NOW)
+    assert old["title"] == "Anchors haven't been backed up for 5 days" and old["action"]["id"] == "backup"
+    assert "1 anchor saved on this PC since" in old["message"] and " is still not on GitHub" in old["message"]
+    assert "secondary" not in vm.home_state(status())                                  # nothing new: no button
+    green = vm.home_state(status(head_seq=12, unanchored_since="2026-12-19T17:50:00Z"), now=NOW)
+    assert green["level"] == "green" and green["secondary"]["id"] == "backup"
+
+
+def result(**kw):
+    base = dict(anchored=False, anchor_seq=40, committed=False, push_tried=False, pushed=False, push_output="",
+                status=PushStatus("up-to-date"), reason="", pushed_count=0)
+    base.update(kw)
+    return service.BackupResult(**base)
+
+
+def test_backup_summary():
+    s = vm.backup_summary(result(anchored=True, committed=True, push_tried=True, pushed=True, pushed_count=1))
+    assert (s["kind"], s["title"], s["text"]) == ("success", "Backed up", "Saved an anchor at entry #40 and copied it to GitHub.")
+    s = vm.backup_summary(result(push_tried=True, pushed=True, pushed_count=2))
+    assert s["text"] == "Copied 2 waiting anchors to GitHub."
+    assert vm.backup_summary(result(reason="nothing-to-push"))["title"] == "Already backed up"
+    s = vm.backup_summary(result(anchored=True, reason="no-upstream"))
+    assert (s["title"], s["settings"]) == ("Anchor saved on this PC", True)
+    assert vm.backup_summary(result(reason="not-a-repo"))["title"] == "Nothing new to anchor"
+    s = vm.backup_summary(result(anchored=True, push_tried=True, reason="push-failed"))
+    assert s["kind"] == "error" and s["text"].startswith("An anchor for entry #40 was saved on this PC.")
+    assert "would fail" in vm.backup_summary(result(reason="diverged"))["text"]

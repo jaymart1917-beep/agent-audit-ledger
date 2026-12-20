@@ -44,7 +44,7 @@ def test_boot_home_and_sessions(api):
     boot = ok(api.boot())
     assert boot["theme"] == "system" and boot["welcome_seen"] is False
     home = ok(api.home())
-    assert home["state"]["level"] == "amber" and home["state"]["action"]["id"] == "anchor"   # no anchor yet
+    assert home["state"]["level"] == "amber" and home["state"]["action"]["id"] == "backup"   # no anchor yet
     assert home["remote"]["checked"] is False and home["recording"]["title"]
     assert {r["label"] for r in home["recording"]["rows"]} >= {"Claude Code", "Claim Verifier", "Hooks set up in"}
     checked = ok(api.home(True))                     # no anchors repo: the check fails quietly
@@ -157,3 +157,15 @@ def test_session_has_timeline_and_changes(api, tmp_path, monkeypatch):
     monkeypatch.setattr(app_web.service, "change_stamp", lambda *a: 1 / 0)
     assert ok(api.changes()) == {"stamp": "unavailable", "session_last": 0}
     assert not (tmp_path / "errors.log").exists()          # polling failures never spam errors.log
+
+
+def test_backup_api(api, monkeypatch):
+    r = api.backup()                   # synthetic api: anchors folder isn't a git repo
+    d = ok(r)
+    assert d["anchored"] is True and d["reason"] == "not-a-repo" and d["problem"] is None
+    assert d["summary"]["settings"] is True
+    failed = service.BackupResult(False, 5, True, True, False, "fatal: Authentication failed",
+                                  service.PushStatus("ahead", 1), "push-failed")
+    monkeypatch.setattr(app_web.service, "back_up_now", lambda: failed)
+    d = ok(api.backup())
+    assert d["problem"]["kind"] == "signin" and d["summary"]["kind"] == "error"

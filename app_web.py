@@ -175,6 +175,14 @@ class Api:
                     problem=None if r.ok else vm.push_problem(r.output))
 
     @exposed
+    def backup(self):
+        r = service.back_up_now()
+        failed = r.push_tried and not r.pushed
+        return dict(anchored=r.anchored, seq=r.anchor_seq, pushed=r.pushed, reason=r.reason,
+                    output=r.push_output, summary=vm.backup_summary(r),
+                    problem=vm.push_problem(r.push_output) if failed else None)
+
+    @exposed
     def open_anchors_terminal(self):
         repo = service.anchors_repo(load_config().anchors_path)
         if not repo.is_dir():

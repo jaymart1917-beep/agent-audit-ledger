@@ -250,3 +250,89 @@ def test_change_stamp(ledger, cfg):
 def test_change_stamp_without_a_ledger(tmp_path):
     from conftest import make_cfg
     assert service.change_stamp(cfg=make_cfg(tmp_path / "none"))["head"] == 0
+
+
+# --- Back up now -----------------------------------------------------------------------------
+
+def _git_env(monkeypatch):
+    for k, v in GIT_ENV.items():
+        monkeypatch.setenv(k, v)
+
+
+def test_back_up_now_anchors_commits_and_pushes(ledger, cfg, anchors_repo, monkeypatch):
+    _git_env(monkeypatch)
+    fill(ledger, 3)
+    r = service.back_up_now(cfg=cfg)
+    assert (r.anchored, r.anchor_seq, r.committed, r.push_tried, r.pushed, r.reason, r.pushed_count) == \
+        (True, 3, True, True, True, "", 1)
+    assert r.status.state == "up-to-date"
+    again = service.back_up_now(cfg=cfg)
+    assert (again.anchored, again.committed, again.push_tried, again.reason) == (False, False, False, "nothing-to-push")
+
+
+def test_back_up_now_commits_a_leftover_anchor(ledger, cfg, anchors_repo, monkeypatch):
+    _git_env(monkeypatch)
+    fill(ledger, 2)
+    write_anchor(ledger.conn, cfg.anchors_path)        # written but never committed (a failed commit earlier)
+    r = service.back_up_now(cfg=cfg)
+    assert (r.anchored, r.committed, r.pushed) == (False, True, True)
+
+
+def test_back_up_now_without_github(ledger, cfg, tmp_path, monkeypatch):
+    _git_env(monkeypatch)
+    fill(ledger, 2)
+    r = service.back_up_now(cfg=cfg)                    # anchors folder isn't a git repo at all
+    assert (r.anchored, r.committed, r.push_tried, r.reason) == (True, False, False, "not-a-repo")
+    git("init", "-q", "-b", "main", str(cfg.anchors_path.parent))
+    fill(ledger, 1)
+    r = service.back_up_now(cfg=cfg)                    # a repo, but no GitHub remote
+    assert (r.anchored, r.committed, r.reason) == (True, True, "no-upstream")
+
+
+def test_back_up_now_when_github_is_ahead_or_unreachable(tmp_path, ledger, cfg, anchors_repo, monkeypatch):
+    _git_env(monkeypatch)
+    _push_from_other_clone(tmp_path, tmp_path / "remote.git")
+    service.fetch_anchors(cfg.anchors_path)
+    fill(ledger, 2)
+    r = service.back_up_now(cfg=cfg)
+    assert (r.committed, r.push_tried, r.reason) == (True, False, "diverged")
+
+    git("remote", "set-url", "origin", str(tmp_path / "gone.git"), cwd=anchors_repo)
+    git("reset", "-q", "--hard", "origin/main", cwd=anchors_repo)    # back in step, so a push is tried
+    fill(ledger, 1)
+    r = service.back_up_now(cfg=cfg)
+    assert (r.push_tried, r.pushed, r.reason) == (True, False, "push-failed") and r.push_output
+
+
+def test_back_up_now_refuses_broken_chain_and_public_folder(ledger, cfg, anchors_repo, monkeypatch, tmp_path):
+    fill(ledger, 3)
+    public = ROOT / "anchors" / "pytest-should-not-exist.jsonl"
+    cfg_public = cfg._replace(anchors_path=public)
+    with pytest.raises(ValueError, match="inside this project"):
+        service.back_up_now(cfg=cfg_public)
+    assert not public.exists()
+    bypass_triggers(ledger.conn)
+    ledger.conn.execute("UPDATE entries SET payload_json = '{\"i\":9}' WHERE seq = 2")
+    ledger.conn.commit()
+    with pytest.raises(ValueError, match="broken"):
+        service.back_up_now(cfg=cfg)
+    assert not cfg.anchors_path.exists()
+
+
+def test_push_status_reports_oldest_unpushed(ledger, cfg, anchors_repo, monkeypatch):
+    fill(ledger, 1)
+    _commit_head_anchor(ledger, cfg, monkeypatch)
+    ps = service.push_status(anchors_repo)
+    assert ps.state == "ahead" and ps.oldest_unpushed and ps.oldest_unpushed[:4].isdigit()
+
+
+def test_refuse_public_anchors_allows_a_nested_private_repo(tmp_path, monkeypatch):
+    proj = tmp_path / "proj"
+    git("init", "-q", "-b", "main", str(proj))
+    monkeypatch.setattr(service, "ROOT", proj)
+    with pytest.raises(ValueError, match="inside this project"):
+        service.refuse_public_anchors(proj / "anchors" / "anchors.jsonl")      # part of the public repo
+    nested = proj / "my-tests" / "anchors"
+    git("init", "-q", "-b", "main", str(nested))
+    service.refuse_public_anchors(nested / "anchors.jsonl")                    # its own repo: allowed
+    service.refuse_public_anchors(tmp_path / "elsewhere" / "anchors.jsonl")    # outside: allowed

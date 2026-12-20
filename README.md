@@ -199,6 +199,8 @@ The app is a local HTML page in [app_ui/](app_ui/) shown with [pywebview](https:
 | Reports | Reports you've made, newest first. They open in your default app |
 | Settings | Theme (follows Windows by default) and the anchors repo folder, saved to `config.local.toml` so the hook uses it too |
 
+**Back up now** does the routine in one click: it saves an anchor if there are new entries, commits the anchors file (including a change an earlier failed commit left behind), and pushes it. Each step is skipped when there's nothing to do, and it refuses on a broken chain or when the anchors folder is part of this public project. It's the main button whenever anchors are missing, new activity has gone unanchored for an hour, or anchors are waiting to be pushed, and it's also in Settings. After anchors have waited 3 days, Home says so in its title.
+
 The push status normally comes from this PC's own git refs, so it needs no network. "Check again" also runs `git fetch` in the anchors repo, so it can say GitHub has the latest anchor, or that GitHub has changes this PC doesn't. If a push fails, the app says why in plain words (sign-in expired, no connection, GitHub has newer anchors, repo not found) and can open a terminal in the anchors folder. Git is never allowed to show a login prompt, so a push can't hang.
 
 The session timeline lists every event in order: your requests, commands, files written or read, web pages, AI model calls and sign-offs. A tool's start and result are one line, with how long it took or why it failed. Lines that a check flagged have an amber edge and name the check, and clicking a line shows its full text and log entry numbers. You can search it and filter it to requests, commands, files, websites or problems. Text is redacted again before it's shown, so a secret that C6 finds in the log isn't displayed.
@@ -290,7 +292,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 
 ## Tests
 
-213 tests, run with `pytest`. They cover:
+223 tests, run with `pytest`. They cover:
 
 - A clean chain verifies, and the hash formula matches this README.
 - Editing a payload directly in SQLite (triggers dropped first) fails at exactly that seq. So do edits to the payload hash or the actor.
@@ -300,7 +302,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 - Every control has a passing case and an exception case.
 - Report, sign-off (including stale and mismatched reports), export, and the wrapper against a fake LLM server.
 - The desktop app's logic: status, push status and pushing against a local bare repo, sessions, report and sign-off. A smoke test opens the classic window and checks it loads.
-- The new app's plain-English layer: every status-card state and its priority, session badges, friendly names and times, push-failure explanations, the Recording card, the session timeline (pairing, flags, redaction), the change check behind auto-refresh, and the Python API called with no window, including friendly errors and that reports can only be opened from `reports/`.
+- The new app's plain-English layer: every status-card state and its priority, session badges, friendly names and times, push-failure explanations, the Recording card, the session timeline (pairing, flags, redaction), the change check behind auto-refresh, Back up now (each step, leftover commits, no GitHub remote, GitHub ahead, a failed push, refusing a public folder), and the Python API called with no window, including friendly errors and that reports can only be opened from `reports/`.
 - Checking with GitHub: a push from another clone shows as behind after a fetch, and as diverged once this PC also has a new anchor.
 
 The tests never call a real model.

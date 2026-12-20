@@ -130,6 +130,8 @@ def plural(n: int, word: str, many: str | None = None) -> str:
 # --- home status card ---------------------------------------------------------------
 
 UNANCHORED_GRACE_MINUTES = 60   # a running session is anchored at SessionEnd; past this, say so
+UNPUSHED_REMIND_DAYS = 3        # anchors waiting this long to reach GitHub get a louder title
+BACKUP = dict(id="backup", label="Back up now")
 
 
 def minutes_since(ts: str | None, now: datetime | None = None) -> float | None:
@@ -155,7 +157,7 @@ def home_state(st: Status, now: datetime | None = None) -> dict:
         s = dict(level="amber", title="No anchors saved yet",
                  message="Anchors are fingerprints of the log kept in a separate git repo. They prove "
                          "the log wasn't rebuilt later. One is saved when a Claude Code session ends.",
-                 action=dict(id="anchor", label="Save an anchor now"))
+                 action=BACKUP)
     elif not st.anchors_ok:
         s = dict(level="red", title="The log doesn't match its anchors",
                  message="A fingerprint saved earlier no longer matches the log, so it was changed or "
@@ -174,7 +176,7 @@ def home_state(st: Status, now: datetime | None = None) -> dict:
                          f"{verb} covered by an anchor. Until one is saved, "
                          f"{pron} could be deleted from the end of the log without a "
                          "trace. A Claude Code session saves one when it ends.",
-                 action=dict(id="anchor", label="Anchor now"))
+                 action=BACKUP)
     elif st.push.state in ("behind", "diverged"):
         s = dict(level="amber", title="GitHub's copy doesn't match this PC",
                  message="The anchors on GitHub have changes this PC doesn't have. That happens if anchors "
@@ -182,11 +184,19 @@ def home_state(st: Status, now: datetime | None = None) -> dict:
                          "the two before you push.",
                  action=dict(id="verify", label="Check again"))
     elif st.push.state == "ahead":
-        s = dict(level="amber", title="Anchors not pushed yet",
-                 message=f"Your log checks out. {plural(st.push.ahead, 'anchor')} "
-                         f"{'is' if st.push.ahead == 1 else 'are'} saved on this PC but not copied to "
-                         f"GitHub yet. Push {'it' if st.push.ahead == 1 else 'them'} so there's a copy off this machine.",
-                 action=dict(id="push", label="Push anchors"))
+        n, one = plural(st.push.ahead, "anchor"), st.push.ahead == 1
+        days = int((minutes_since(st.push.oldest_unpushed, now) or 0) // 1440)
+        if days >= UNPUSHED_REMIND_DAYS:
+            s = dict(level="amber", title=f"Anchors haven't been backed up for {days} days",
+                     message=f"Your log checks out, but {n} saved on this PC since "
+                             f"{friendly_when(st.push.oldest_unpushed, now)} {'is' if one else 'are'} still not on "
+                             "GitHub. Until then, the only copy is on this machine.",
+                     action=BACKUP)
+        else:
+            s = dict(level="amber", title="Anchors not pushed yet",
+                     message=f"Your log checks out. {n} {'is' if one else 'are'} saved on this PC but not "
+                             f"copied to GitHub yet. Back up now so there's a copy off this machine.",
+                     action=BACKUP)
     elif st.push.state in ("no-upstream", "not-a-repo", "error"):
         s = dict(level="amber", title="Anchors aren't backed up off this PC",
                  message="Your log checks out, but the anchors folder has no GitHub copy set up, so "
@@ -200,6 +210,8 @@ def home_state(st: Status, now: datetime | None = None) -> dict:
         s = dict(level="green", title="Everything checks out",
                  message=f"Nothing in the log has changed since it was written, and {backed}{extra}",
                  action=dict(id="verify", label="Check again"))
+        if behind:
+            s["secondary"] = BACKUP
     s["details"] = status_details(st, behind)
     return s
 
@@ -543,3 +555,28 @@ def session_timeline(audit, now: datetime | None = None) -> list[dict]:
         items.append(item)
     items.sort(key=lambda i: i["seq"])
     return items
+
+
+# --- Back up now: what happened, in one toast ----------------------------------------------
+
+def backup_summary(r) -> dict:
+    """kind (success/info/error), title, text, and whether Settings is the next step."""
+    saved = (f"An anchor for entry #{r.anchor_seq} was saved on this PC" if r.anchored
+             else "The anchors were committed on this PC" if r.committed else "")
+    if r.reason == "push-failed":
+        return dict(kind="error", title="Saved, but not copied to GitHub" if saved else "Couldn't copy to GitHub",
+                    text=(saved + ". " if saved else "") + "The push didn't go through.", settings=False)
+    if r.reason == "" and r.pushed:
+        text = (f"Saved an anchor at entry #{r.anchor_seq} and copied it to GitHub." if r.anchored
+                else f"Copied {plural(r.pushed_count, 'waiting anchor')} to GitHub.")
+        return dict(kind="success", title="Backed up", text=text, settings=False)
+    if r.reason == "nothing-to-push":
+        return dict(kind="success", title="Already backed up",
+                    text="The latest entry is anchored, and that anchor is on GitHub.", settings=False)
+    if r.reason in ("behind", "diverged"):
+        return dict(kind="info", title="Saved, but not pushed" if saved else "Not pushed",
+                    text=(saved + ". " if saved else "") + "GitHub has anchors this PC doesn't, so a push "
+                         "would fail. Compare the two first.", settings=False)
+    return dict(kind="info", title="Anchor saved on this PC" if r.anchored else "Nothing new to anchor",
+                text="It isn't copied to GitHub because the anchors folder isn't linked to GitHub yet. "
+                     "Set that up in Settings.", settings=True)

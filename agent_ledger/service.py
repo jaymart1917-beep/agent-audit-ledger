@@ -34,6 +34,7 @@ class PushStatus:
     message: str = ""
     behind: int = 0               # commits on the upstream this clone doesn't have (known after a fetch)
     remote_checked: bool = False  # True only right after a successful fetch
+    oldest_unpushed: str | None = None   # commit time of the oldest commit not on the upstream
 
 
 @dataclass
@@ -91,7 +92,14 @@ def push_status(repo: Path) -> PushStatus:
     if behind:
         return PushStatus("behind", 0, upstream, f"{upstream} has {behind} commit(s) this PC doesn't have", behind)
     if ahead:
-        return PushStatus("ahead", ahead, upstream, f"{ahead} commit(s) not pushed to {upstream}")
+        oldest = None
+        try:
+            log = _git(repo, "log", "--reverse", "--format=%cI", "@{u}..HEAD")
+            oldest = (log.stdout.split() or [None])[0] if log.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return PushStatus("ahead", ahead, upstream, f"{ahead} commit(s) not pushed to {upstream}",
+                          oldest_unpushed=oldest)
     return PushStatus("up-to-date", 0, upstream, f"up to date with {upstream}")
 
 
@@ -331,10 +339,30 @@ def list_reports(out_dir: Path | None = None) -> list[dict]:
     return sorted(rows, key=lambda r: r["made_at"], reverse=True)
 
 
+def refuse_public_anchors(anchors_path: Path) -> None:
+    """Real anchors belong in a private repo. The default anchors/ folder inside this
+    project is for the synthetic demo and is published with it."""
+    p, root = Path(anchors_path).resolve(), ROOT.resolve()
+    if p != root and root not in p.parents:
+        return
+    folder = p.parent
+    while not folder.exists() and folder != root:
+        folder = folder.parent
+    try:      # a separate repo nested in an ignored folder (my-tests/...) is fine; this repo isn't
+        top = _git(folder, "rev-parse", "--show-toplevel")
+        if top.returncode == 0 and Path(top.stdout.strip()).resolve() != root:
+            return
+    except (OSError, subprocess.SubprocessError):
+        pass
+    raise ValueError("the anchors folder is inside this project, which is public. "
+                     "Pick your private anchors repo in Settings first")
+
+
 def anchor_now(db: Path | str | None = None, cfg: Config | None = None, commit: bool = True) -> dict:
     """Write the current head to the anchors file and commit it there (never pushes)."""
     from .anchor import commit_anchor, write_anchor
     cfg = cfg or load_config()
+    refuse_public_anchors(cfg.anchors_path)
     with _open(db, cfg) as led:
         r = verify_chain(led.conn)
         if not r.ok:
@@ -452,3 +480,52 @@ def change_stamp(session_id: str = "", cfg: Config | None = None) -> dict:
             return -1
     stamp = f"{head}:{count}:{size(cfg.anchors_path)}:{size(cfg.errors_log)}"
     return dict(stamp=stamp, head=head, session_last=last)
+
+
+# --- one click: anchor what's new, commit it, push it ------------------------------------
+
+@dataclass
+class BackupResult:
+    anchored: bool                # a new anchor was written this time
+    anchor_seq: int | None
+    committed: bool               # an anchors commit was made this time
+    push_tried: bool
+    pushed: bool
+    push_output: str
+    status: PushStatus            # the anchors repo after all of this
+    reason: str = ""
+    pushed_count: int = 0         # anchors commits the push sent              # why there was no push: not-a-repo, no-upstream, behind, diverged,
+                                  # nothing-to-push, error; or push-failed
+
+
+def _anchors_dirty(anchors_path: Path) -> bool:
+    p = Path(anchors_path).resolve()
+    r = _git(p.parent, "status", "--porcelain", "--", p.name)
+    return r.returncode == 0 and bool(r.stdout.strip())
+
+
+def back_up_now(db: Path | str | None = None, cfg: Config | None = None, timeout: float = 90.0) -> BackupResult:
+    """Anchor the head if it isn't yet, commit the anchors file if it has changes (also ones an
+    earlier failed commit left behind), then push. Each step is skipped when there's nothing to
+    do. Refuses on a broken chain (anchor_now). Never pushes this project's own repo."""
+    from .anchor import commit_anchor
+    cfg = cfg or load_config()
+    repo = anchors_repo(cfg.anchors_path)
+    is_repo = push_status(repo).state != "not-a-repo"
+    a = anchor_now(db, cfg, commit=False)
+    committed = False
+    if is_repo and cfg.anchor_git_commit and _anchors_dirty(cfg.anchors_path):
+        last = last_anchor(cfg.anchors_path) or {"seq": a["seq"], "entry_hash": ""}
+        commit_anchor(cfg.anchors_path, last, forbidden_repo=ROOT)
+        committed = True
+    st = push_status(repo)
+
+    def done(reason: str, tried=False, ok=False, out="", status=st) -> BackupResult:
+        return BackupResult(a["written"], a["seq"], committed, tried, ok, out, status, reason,
+                            st.ahead if ok else 0)
+    if st.state in ("not-a-repo", "no-upstream", "error", "behind", "diverged"):
+        return done(st.state)
+    if st.state == "up-to-date":
+        return done("nothing-to-push")
+    r = push_anchors(cfg.anchors_path, timeout)
+    return done("" if r.ok else "push-failed", True, r.ok, r.output, r.status)

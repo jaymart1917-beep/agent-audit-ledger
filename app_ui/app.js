@@ -176,7 +176,7 @@ async function go(page, params = {}) {
 const stale = token => token !== state.nav;
 
 /* --- Home ---------------------------------------------------------------------------------- */
-const FIX_ICON = { verify: "refresh", push: "cloud", anchor: "anchor", protect: "lock", settings: "sliders" };
+const FIX_ICON = { verify: "refresh", push: "cloud", anchor: "anchor", backup: "cloud", protect: "lock", settings: "sliders" };
 
 function statusCard(s, justVerified = false) {
   const ic = { green: "shield", amber: "alert", red: "octagon" }[s.level];
@@ -184,7 +184,9 @@ function statusCard(s, justVerified = false) {
   const iconHtml = check
     ? `<svg class="icon check-draw" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`
     : icon(ic);
-  const extra = s.level !== "green" && s.action.id !== "verify"
+  const extra = s.secondary
+    ? `<button class="btn ghost" data-action="fix" data-fix="${esc(s.secondary.id)}">${icon(FIX_ICON[s.secondary.id] || "refresh")}${esc(s.secondary.label)}</button>`
+    : s.level !== "green" && s.action.id !== "verify"
     ? `<button class="btn ghost" data-action="fix" data-fix="verify">${icon("refresh")}Check again</button>` : "";
   return `<section class="card status ${esc(s.level)} rise" aria-live="polite">
     <div class="status-row">
@@ -218,7 +220,7 @@ function recordingCard(r) {
 function pushProblem(r) {
   const p = r.problem;
   const m = openModal(`<div class="modal-head"><h2>${esc(p.title)}</h2></div>
-    <div class="modal-body"><p>${esc(p.text)}</p>
+    <div class="modal-body">${r.note ? `<p class="muted">${esc(r.note)}</p>` : ""}<p>${esc(p.text)}</p>
       <details class="git-out"><summary>Git's output</summary><pre class="output">${esc(r.output)}</pre></details></div>
     <div class="modal-foot"><button class="btn ghost" data-close>Close</button>
       ${p.terminal ? `<button class="btn primary" data-term>${icon("terminal")}Open a terminal there</button>` : ""}</div>`);
@@ -288,6 +290,17 @@ async function fix(kind, btn) {
       const r = await withBusy(() => call("push"), btn);
       if (r.pushed) toast("success", "Anchors pushed to GitHub", "There's now a copy off this PC.", { label: "View git output", fn: () => showOutput("Push output", r.output) });
       else pushProblem(r);
+    } else if (kind === "backup") {
+      const r = await withBusy(() => call("backup"), btn);
+      const sum = r.summary;
+      if (r.problem) pushProblem({ problem: r.problem, output: r.output, note: sum.text.replace(/ The push didn't go through\.$/, "") });
+      else toast(sum.kind, sum.title, sum.text,
+        sum.settings ? { label: "Open Settings", fn: () => go("settings") }
+          : r.output ? { label: "View git output", fn: () => showOutput("Push output", r.output) } : null);
+      if (state.page === "settings" && $("#backup-line span")) {
+        const st = await call("settings").catch(() => null);
+        if (st) $("#backup-line span").textContent = `GitHub copy: ${st.backup}`;
+      }
     } else if (kind === "anchor") {
       const r = await withBusy(() => call("anchor"), btn);
       toast("success", r.written ? "Anchor saved" : "Already anchored",
@@ -653,6 +666,8 @@ async function renderSettings(el, token) {
             <button class="btn" data-action="browse">${icon("folder")}Browse</button>
             <button class="btn primary" data-action="save-anchors">Save</button></div></div>
         <div class="note" id="backup-line">${icon("cloud", "sm")}<span>GitHub copy: ${esc(s.backup || "unknown")}</span></div>
+        <div class="backup-row"><button class="btn" data-action="fix" data-fix="backup">${icon("cloud")}Back up now</button>
+          <span class="faint">Saves an anchor for anything new, commits it and pushes it to GitHub.</span></div>
         ${s.env_override ? `<div class="note amber">${icon("alert", "sm")}The AGENT_LEDGER_ANCHORS environment variable is set, so it overrides this folder.</div>` : ""}
         <p class="faint">Saved in config.local.toml, so the Claude Code hook uses the same folder.</p>
       </div></section>

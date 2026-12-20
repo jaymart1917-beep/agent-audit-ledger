@@ -266,6 +266,7 @@ code, .mono { font-family: var(--font-mono); font-size: .92em; }
 .input:focus { outline: 0; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 textarea.input { resize: vertical; min-height: 72px; }
 .input-row { display: flex; gap: var(--space-2); }
+.backup-row { display: flex; gap: var(--space-3); align-items: center; flex-wrap: wrap; }
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: var(--space-2) var(--space-5); font-size: var(--text-sm); }
 .kv dt { color: var(--text-2); } .kv dd { margin: 0; overflow-wrap: anywhere; }
 .note { display: flex; gap: var(--space-2); align-items: flex-start; padding: var(--space-3); border-radius: var(--radius);
