@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 from agent_ledger import __version__, appsettings, service  # noqa: E402
-from agent_ledger import mdview                              # noqa: E402
+from agent_ledger import advisor, mdview                     # noqa: E402
 from agent_ledger import viewmodel as vm                     # noqa: E402
 from agent_ledger.audit import read_report_marker            # noqa: E402
 from agent_ledger.config import load_config                  # noqa: E402
@@ -200,12 +200,15 @@ class Api:
         state = vm.home_state(st)
         cards = self._cards()
         counts = {k: sum(1 for c in cards if c["badge"]["kind"] == k) for k in ("review", "exceptions", "signed")}
+        counts["needs"] = counts["review"] + counts["exceptions"]
         try:
             recording = vm.recording_card(service.recording_health())
         except Exception as e:               # the card is extra: never let it break Home
             log_error("recording_health", e)
             recording = None
-        return dict(state=state, recent=cards[:4], counts=counts, total=len(cards),
+        who = self._reviewer_words(load_config())
+        advice = advisor.home_advice(state, counts, recording, who["reviewer"], len(who["reviewers"]))
+        return dict(state=state, advice=advice, recent=cards[:4], counts=counts, total=len(cards),
                     recording=recording, remote=remote)
 
     @exposed
@@ -355,7 +358,8 @@ class Api:
         return dict(theme=s["theme"], anchors_repo=str(cfg.anchors_path.parent), anchors_file=str(cfg.anchors_path),
                     env_override=bool(os.environ.get("AGENT_LEDGER_ANCHORS")), ledger=str(cfg.db_path),
                     local_config=str(ROOT / "config.local.toml"), version=__version__,
-                    backup=service.push_status(service.anchors_repo(cfg.anchors_path)).message,
+                    backup=(push := service.push_status(service.anchors_repo(cfg.anchors_path))).message,
+                    backup_ok=push.state == "up-to-date",
                     timestamps=self._timestamp_words(cfg), signing=self._signing_words(cfg),
                     **self._reviewer_words(cfg))
 

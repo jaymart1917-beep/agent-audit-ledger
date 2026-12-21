@@ -13,7 +13,7 @@ const plural = (n, w, many) => `${n} ${n === 1 ? w : (many || w + "s")}`;
 
 const state = { page: "home", sessionId: null, filter: "all", query: "", boot: {}, home: null,
                 sessions: null, session: null, busy: 0, nav: 0,
-                tl: { id: null, filter: "all", query: "", shown: 150 } };
+                tl: { id: null, filter: "all", query: "", shown: 150, open: false } };
 
 /* --- talking to Python ----------------------------------------------------------- */
 function apiReady() {
@@ -170,7 +170,9 @@ function sessionCard(c) {
       <div class="grow"><div class="sc-name">${esc(c.name)}</div><div class="sc-when">${esc(c.when)}</div></div></div>
     <div class="sc-meta"><span>${icon("bolt", "sm")}${esc(plural(c.actions, "action"))}</span>
       ${c.duration ? `<span>${icon("clock", "sm")}${esc(c.duration)}</span>` : ""}</div>
-    <div class="sc-foot">${badge(c.badge)}<span class="sc-sub">${esc(c.badge.sub)}</span></div>
+    <div class="sc-foot">${badge(c.badge)}${c.badge.kind === "signed" || c.badge.sub.startsWith("New activity")
+      ? `<span class="sc-sub">${esc(c.badge.sub)}</span>`
+      : `<span class="sc-sub adv ${esc(c.advice.verdict)}">${esc(c.advice.text)}</span>`}</div>
   </button>`;
 }
 
@@ -192,8 +194,8 @@ function applyTheme(t) {
 }
 
 function updateChrome(home) {
-  const lvl = home.state.level;
-  const short = { green: "All good", amber: "Needs attention", red: "Problem found" }[lvl];
+  const lvl = home.advice ? home.advice.mood : home.state.level;
+  const short = { green: "All good", amber: "Things to do", red: "Problem found" }[lvl];
   $("#health").innerHTML = `<span class="dot ${lvl}"></span><span>${esc(short)}</span>`;
   const n = home.counts.review + home.counts.exceptions;
   const nav = $("#nav-review");
@@ -236,36 +238,43 @@ const stale = token => token !== state.nav;
 const FIX_ICON = { verify: "refresh", push: "cloud", anchor: "anchor", backup: "cloud", protect: "lock", settings: "sliders",
   signing: "pen" };
 
-function statusCard(s, justVerified = false) {
-  const ic = { green: "shield", amber: "alert", red: "octagon" }[s.level];
-  const check = justVerified && s.level === "green";
+const TODO_ICON = { red: "octagon", amber: "alert", blue: "stack", setup: "sparkle" };
+
+function todoButton(a, primary) {
+  const cls = `btn${primary ? " primary" : ""}`;
+  if (a.kind === "fix") return `<button class="${cls}" data-action="fix" data-fix="${esc(a.id)}">${icon(FIX_ICON[a.id] || "refresh")}${esc(a.label)}</button>`;
+  if (a.kind === "nav") return `<button class="${cls}" data-action="nav" data-page="${esc(a.page)}"${a.filter ? ` data-filter="${esc(a.filter)}"` : ""}>${esc(a.label)}${icon("chev-r", "sm")}</button>`;
+  return `<button class="${cls}" data-action="open-errors">${icon("file")}${esc(a.label)}</button>`;
+}
+
+function auditorCard(d, justVerified = false) {
+  const a = d.advice, s = d.state;
+  const check = justVerified && a.mood === "green";
   const iconHtml = check
     ? `<svg class="icon check-draw" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`
-    : icon(ic);
-  const extra = s.secondary
-    ? `<button class="btn ghost" data-action="fix" data-fix="${esc(s.secondary.id)}">${icon(FIX_ICON[s.secondary.id] || "refresh")}${esc(s.secondary.label)}</button>`
-    : s.level !== "green" && s.action.id !== "verify"
-    ? `<button class="btn ghost" data-action="fix" data-fix="verify">${icon("refresh")}Check again</button>` : "";
-  return `<section class="card status ${esc(s.level)} rise" aria-live="polite">
-    <div class="status-row">
+    : icon({ green: "shield", amber: "alert", red: "octagon" }[a.mood]);
+  const todos = a.todos.length ? `<ol class="todos">${a.todos.map((t, i) => `<li class="todo ${esc(t.level)}">
+      <span class="todo-num">${icon(TODO_ICON[t.level] || "info", "sm")}</span>
+      <div class="grow"><div class="todo-title">${esc(t.title)}</div><div class="todo-why">${esc(t.why)}</div></div>
+      <div class="todo-act">${todoButton(t.action, i === 0)}</div></li>`).join("")}</ol>` : "";
+  return `<section class="card status auditor ${esc(a.mood)} rise" aria-live="polite">
+    <div class="aud-head">
       <div class="status-icon ${check ? "pop" : ""}">${iconHtml}</div>
-      <div class="grow">
-        <h2 class="status-title">${esc(s.title)}</h2>
-        <p class="status-msg">${esc(s.message)}</p>
-        <div class="status-actions">
-          <button class="btn primary" data-action="fix" data-fix="${esc(s.action.id)}">${icon(FIX_ICON[s.action.id] || "refresh")}${esc(s.action.label)}</button>${extra}
-        </div>
-        <button class="expander-btn" data-action="toggle" aria-expanded="false">Details ${icon("chev-d", "sm")}</button>
-        <div class="expander"><div><dl class="details-grid">
-          ${s.details.map(d => `<dt>${esc(d.label)}</dt><dd>${esc(d.value)}</dd>`).join("")}
-        </dl></div></div>
-      </div>
+      <div class="grow"><div class="aud-who">Your auditor says</div><h2 class="status-title">${esc(a.headline)}</h2></div>
+      <button class="btn ghost sm" data-action="fix" data-fix="verify">${icon("refresh", "sm")}Check again</button>
     </div>
+    ${todos}
+    <button class="expander-btn" data-action="toggle" aria-expanded="false">The technical details ${icon("chev-d", "sm")}</button>
+    <div class="expander"><div><p class="tech-status"><strong>${esc(s.title)}.</strong> ${esc(s.message)}</p>
+      <dl class="details-grid">${s.details.map(x => `<dt>${esc(x.label)}</dt><dd>${esc(x.value)}</dd>`).join("")}</dl></div></div>
   </section>`;
 }
 
 function recordingCard(r) {
   if (!r) return "";
+  if (r.level === "ok") {
+    return `<div class="rec-line rise">${icon("check", "sm")}<span><strong>Recording is on.</strong> Everything your agents do is being written down.</span></div>`;
+  }
   const ic = { ok: "check", warn: "alert", info: "info" }[r.level] || "info";
   const act = r.action ? `<button class="btn" data-action="open-errors">${icon("file")}${esc(r.action.label)}</button>` : "";
   return `<section class="card recording ${esc(r.level)} rise" aria-label="Recording">
@@ -294,11 +303,11 @@ function pushProblem(r) {
 function homeBody(d, justVerified) {
   const stat = (n, label, tone, filter) => `<button class="card stat rise" data-action="nav" data-page="sessions" data-filter="${filter}">
     <div class="stat-num">${n}</div><div class="stat-label"><span class="dot ${tone}"></span>${label}</div></button>`;
-  return `${statusCard(d.state, justVerified)}
+  return `${auditorCard(d, justVerified)}
     <div class="stats">
-      ${stat(d.counts.review, "Need your review", "blue-dot", "review")}
-      ${stat(d.counts.exceptions, "Have exceptions", "amber", "exceptions")}
-      ${stat(d.counts.signed, "Signed off", "green", "signed")}
+      ${stat(d.counts.needs, "To review", "blue-dot", "needs")}
+      ${stat(d.counts.signed, "Done", "green", "signed")}
+      ${stat(d.total, "All sessions", "gray-dot", "all")}
     </div>
     ${recordingCard(d.recording)}
     <h2 class="section-title">Recent sessions ${d.total > 4 ? `<button class="link" data-action="nav" data-page="sessions">See all ${d.total} ${icon("chev-r", "sm")}</button>` : ""}</h2>
@@ -308,7 +317,7 @@ function homeBody(d, justVerified) {
 
 async function renderHome(el, token, justVerified = false) {
   const head = `<div class="page-head"><div><h1 class="page-title">${greeting()}</h1>
-    <p class="page-sub">Here's where your AI agents' audit log stands.</p></div></div>`;
+    <p class="page-sub">Your auditor has checked everything your AI agents did.</p></div></div>`;
   if (!state.home) {
     el.innerHTML = `${head}<div class="skel skel-status"></div>
       <div class="stats">${'<div class="card skel-card"><div class="skel skel-line"></div><div class="skel skel-line"></div></div>'.repeat(3)}</div>
@@ -396,7 +405,8 @@ async function refreshHomeQuietly() {
 }
 
 /* --- Sessions --------------------------------------------------------------------------- */
-const FILTERS = [["all", "All"], ["review", "Needs review"], ["exceptions", "Has exceptions"], ["signed", "Signed off"]];
+const FILTERS = [["all", "All"], ["needs", "To review"], ["signed", "Done"]];
+const inFilter = (c, f) => f === "all" || (f === "needs" ? c.badge.kind !== "signed" : c.badge.kind === f);
 
 function sessionSearched(c) {
   const q = state.query.trim().toLowerCase();
@@ -405,7 +415,7 @@ function sessionSearched(c) {
 
 function sessionsGrid() {
   const list = (state.sessions || []).filter(c =>
-    (state.filter === "all" || c.badge.kind === state.filter) && sessionSearched(c));
+    inFilter(c, state.filter) && sessionSearched(c));
   if (!list.length) {
     return `<div class="card empty rise">${icon("search")}<h3>Nothing here</h3>
       <p>${state.sessions && state.sessions.length ? "No sessions match. Try another filter." : "No sessions have been recorded yet."}</p></div>`;
@@ -415,14 +425,14 @@ function sessionsGrid() {
 
 function chips() {
   const found = (state.sessions || []).filter(sessionSearched);
-  const count = k => k === "all" ? found.length : found.filter(c => c.badge.kind === k).length;
+  const count = k => found.filter(c => inFilter(c, k)).length;
   return FILTERS.map(([k, label]) => `<button class="chip" data-action="filter" data-filter="${k}" aria-pressed="${state.filter === k}">
     ${label}${state.sessions ? ` <span class="faint">${count(k)}</span>` : ""}</button>`).join("");
 }
 
 async function renderSessions(el, token) {
   el.innerHTML = `<div class="page-head"><div><h1 class="page-title">Sessions</h1>
-      <p class="page-sub">Each time an agent ran. Open one to review it and sign off.</p></div></div>
+      <p class="page-sub">Each card is one job an agent did. Open one to read what the auditor thinks, then sign it off.</p></div></div>
     <div class="toolbar"><label class="search">${icon("search", "sm")}<input id="search" placeholder="Search sessions" value="${esc(state.query)}" aria-label="Search sessions"></label>
       <div class="chips" id="chips">${chips()}</div></div>
     <div id="sessions-list">${state.sessions ? sessionsGrid() : `<div class="grid">${skelCard().repeat(6)}</div>`}</div>`;
@@ -556,38 +566,69 @@ function wireTimeline() {
   });
 }
 
+const NOTE_ICON = { serious: "octagon", look: "alert", info: "info" };
+const NOTE_WORD = { serious: ["red", "Important"], look: ["amber", "Worth a look"], info: ["gray", "Probably fine"] };
+
+function adviceCard(d) {
+  const a = d.advice;
+  const tone = { fine: "green", look: "amber", stop: "red" }[a.verdict];
+  const signed = d.badge.kind === "signed";
+  const pick = CONCLUSIONS.find(c => c[0] === a.suggest.conclusion);
+  const notes = a.notes.length ? `<ul class="anotes">${a.notes.map(n => `<li class="anote ${esc(n.level)}">
+      <span class="anote-icon">${icon(NOTE_ICON[n.level], "sm")}</span>
+      <div class="grow"><div class="anote-title">${esc(n.title)} <span class="badge ${NOTE_WORD[n.level][0]}">${NOTE_WORD[n.level][1]}</span></div>
+        <p class="anote-text">${esc(n.explain)}</p>
+        <p class="anote-advice"><strong>What to do:</strong> ${esc(n.advice)}</p></div></li>`).join("")}</ul>` : "";
+  const suggest = signed
+    ? `<div class="grow"><div class="suggest-label">Done</div><div>${esc(d.badge.sub)}. Sign off again only if something changed.</div></div>
+       <button class="btn" data-action="sign-off">${icon("pen")}Sign off again</button>`
+    : `<div class="grow"><div class="suggest-label">The auditor suggests</div><div><strong>${esc(pick ? pick[1] : "")}.</strong> ${esc(a.suggest.text)}</div></div>
+       <button class="btn primary" data-action="sign-off">${icon("pen")}Sign off</button>`;
+  return `<section class="card status auditor ${tone} rise">
+    <div class="aud-head"><div class="status-icon">${icon({ fine: "shield", look: "alert", stop: "octagon" }[a.verdict])}</div>
+      <div class="grow"><div class="aud-who">Your auditor says</div><h2 class="status-title">${esc(a.headline)}</h2>
+        <p class="status-msg">${esc(a.summary)}</p></div></div>
+    ${notes}
+    <div class="suggest">${suggest}</div>
+  </section>`;
+}
+
 function sessionBody(d) {
   const look = agentLook(d.name);
+  const open = state.tl.open;
   const history = d.signoffs.length ? `<h2 class="section-title">Sign-offs</h2><div class="history">
     ${d.signoffs.map(s => `<div class="card history-item rise">${icon("pen")}<div class="grow">
       <div><strong>${esc(s.conclusion)}</strong> by ${esc(s.reviewer)} ${reviewBadge(s.review)}</div>
       ${s.review && s.review.state !== "unsigned" ? `<div class="faint">${esc(s.review.text)}${s.review.independent === "no" ? ". The reviewer's own account ran this session." : ""}</div>` : ""}
       <div class="muted">${esc(s.when)}</div>${s.notes ? `<p class="muted">${esc(s.notes)}</p>` : ""}</div></div>`).join("")}</div>` : "";
+  const steps = d.timeline ? d.timeline.length : 0;
   return `<button class="btn ghost sm back" data-action="nav" data-page="sessions">${icon("chev-l", "sm")}All sessions</button>
     <div class="session-head rise">
       <div class="agent-icon ${look.cls}">${icon(look.ic, "lg")}</div>
       <div class="grow"><h1 class="page-title">${esc(d.name)} ${badge(d.badge)}</h1>
-        <div class="muted">${esc(d.when)}${d.duration ? ` · ${esc(d.duration)}` : ""}${d.badge.sub ? ` · ${esc(d.badge.sub)}` : ""}</div></div>
-      <div class="head-actions">
-        <button class="btn" data-action="make-report">${icon("file")}Make report</button>
-        <button class="btn ${d.badge.kind === "signed" ? "" : "primary"}" data-action="sign-off">${icon("pen")}${d.badge.kind === "signed" ? "Sign off again" : "Sign off"}</button>
-      </div>
+        <div class="muted">${esc(d.when)}${d.duration ? ` · ${esc(d.duration)}` : ""}</div></div>
     </div>
-    ${reportLine(d.report)}
-    <label class="check-toggle narrative-toggle"><input type="checkbox" id="narrative"> Add an AI-written summary to the report (slow, needs LM Studio)</label>
-    <div class="tiles">${d.summary.map(s => `<div class="card tile rise"><div class="tile-num">${esc(s.value)}</div><div class="tile-label">${esc(s.label)}</div></div>`).join("")}</div>
-    <h2 class="section-title">Checks <span class="muted">${d.passed} of ${d.total} passed</span></h2>
-    <div class="card checks rise">${d.checks.map(checkRow).join("")}</div>
-    ${timelineSection(d)}
+    ${adviceCard(d)}
     ${history}
-    <button class="expander-btn" data-action="toggle" aria-expanded="false">Technical details ${icon("chev-d", "sm")}</button>
-    <div class="expander"><div><dl class="details-grid">
-      <dt>Session ID</dt><dd>${esc(d.id)}</dd><dt>Agent ID</dt><dd>${esc(d.agent)}</dd>
-      ${d.cwd ? `<dt>Working folder</dt><dd>${esc(d.cwd)}</dd>` : ""}
-      <dt>Websites</dt><dd>${esc(d.hosts.join(", ") || "none")}</dd>
-      <dt>Started</dt><dd>${esc(d.started)}</dd><dt>Last activity</dt><dd>${esc(d.last)}</dd>
-      <dt>Report file</dt><dd>${esc(d.report.path)}</dd>
-    </dl></div></div>`;
+    <button class="btn show-all" data-action="show-all" aria-expanded="${open}">${icon("chev-d", "sm")}<span>${open ? "Hide" : "Show"} everything it did</span>
+      <span class="faint">${plural(steps, "step")} · ${d.total} rules · the report</span></button>
+    <div class="expander ${open ? "open" : ""}" id="all-details"><div>
+      ${reportLine(d.report)}
+      <div class="report-actions"><button class="btn" data-action="make-report">${icon("file")}Make report</button>
+        <label class="check-toggle narrative-toggle"><input type="checkbox" id="narrative"> Add an AI-written summary (slow, needs LM Studio)</label></div>
+      <div class="tiles">${d.summary.map(s => `<div class="card tile"><div class="tile-num">${esc(s.value)}</div><div class="tile-label">${esc(s.label)}</div></div>`).join("")}</div>
+      <h2 class="section-title">The ${d.total} rules <span class="muted">${d.passed} of ${d.total} passed</span></h2>
+      <div class="card checks">${d.checks.map(checkRow).join("")}</div>
+      ${timelineSection(d)}
+      <button class="expander-btn" data-action="toggle" aria-expanded="false">Technical details ${icon("chev-d", "sm")}</button>
+      <div class="expander"><div><dl class="details-grid">
+        <dt>Session ID</dt><dd>${esc(d.id)}</dd><dt>Agent ID</dt><dd>${esc(d.agent)}</dd>
+        ${d.cwd ? `<dt>Working folder</dt><dd>${esc(d.cwd)}</dd>` : ""}
+        <dt>Websites</dt><dd>${esc(d.hosts.join(", ") || "none")}</dd>
+        <dt>Started</dt><dd>${esc(d.started)}</dd><dt>Last activity</dt><dd>${esc(d.last)}</dd>
+        <dt>Report file</dt><dd>${esc(d.report.path)}</dd>
+      </dl></div></div>
+    </div></div>`;
 }
 
 async function renderSession(el, token) {
@@ -597,7 +638,7 @@ async function renderSession(el, token) {
   try {
     const d = await call("session", state.sessionId);
     if (stale(token)) return;
-    if (state.tl.id !== d.id) state.tl = { id: d.id, filter: "all", query: "", shown: TL_PAGE };
+    if (state.tl.id !== d.id) state.tl = { id: d.id, filter: "all", query: "", shown: TL_PAGE, open: false };
     state.session = d;
     el.innerHTML = sessionBody(d);
     wireTimeline();
@@ -679,9 +720,11 @@ function openSignoff() {
     <form class="modal-body" id="signoff-form" novalidate>
       <div id="so-report">${signoffReportNote(d.report)}</div>
       ${signoffNameField()}
-      <div class="field"><label>Conclusion</label><div class="choices">
+      <div class="field"><label>Conclusion</label>
+        ${d.advice && d.badge.kind !== "signed" ? `<div class="field-note">${icon("shield", "sm")}<span>The auditor's suggestion is picked. Change it if you disagree.</span></div>` : ""}
+        <div class="choices">
         ${CONCLUSIONS.map(([v, t, s]) => `<label class="choice"><input type="radio" name="concl" value="${v}"
-          ${d.exceptions && v === "approved-with-exceptions" ? "" : ""}><div><strong>${t}</strong><span>${s}</span></div></label>`).join("")}
+          ${d.advice && d.badge.kind !== "signed" && v === d.advice.suggest.conclusion ? "checked" : ""}><div><strong>${t}</strong><span>${s}</span></div></label>`).join("")}
       </div></div>
       <div class="field"><label for="so-notes">Notes <span class="faint">(optional)</span></label>
         <textarea class="input" id="so-notes" placeholder="What you checked, or what needs follow-up"></textarea></div>
@@ -822,13 +865,24 @@ async function renderSettings(el, token) {
   try { s = await call("settings"); } catch (e) { if (!stale(token)) el.innerHTML = errorBlock(e.message); return; }
   if (stale(token)) return;
   const themeBtn = (v, label, ic) => `<button data-action="theme" data-theme="${v}" aria-pressed="${s.theme === v}">${icon(ic, "sm")}${label}</button>`;
-  el.innerHTML = `<div class="page-head"><div><h1 class="page-title">Settings</h1></div></div>
+  const steps = [
+    [s.backup_ok, "Safety copy goes to GitHub", "Pick a private GitHub repo folder below, then Back up now."],
+    [s.signing.on && !s.signing.can, "Stamp on every page", "Turn on signing below."],
+    [!!s.reviewer, "You're a reviewer", "Add yourself below, under Reviewers."],
+  ];
+  const left = steps.filter(x => !x[0]).length;
+  el.innerHTML = `<div class="page-head"><div><h1 class="page-title">Settings</h1>
+    <p class="page-sub">Set these up once. After that, Home tells you what to do.</p></div></div>
   <div class="settings">
+    <section class="card setting rise"><h3>${left ? `Setup: ${plural(left, "step")} left` : "Setup is done"}</h3>
+      <ul class="setup-list">${steps.map(([done, title, how]) => `<li class="${done ? "done" : ""}">
+        <span class="setup-mark">${icon(done ? "check" : "info", "sm")}</span>
+        <div><strong>${title}</strong>${done ? "" : `<div class="muted">${how}</div>`}</div></li>`).join("")}</ul></section>
     <section class="card setting rise"><h3>Appearance</h3><p>System follows your Windows light or dark setting.</p>
       <div class="setting-body"><div class="seg" id="theme-seg">${themeBtn("system", "System", "monitor")}${themeBtn("light", "Light", "sun")}${themeBtn("dark", "Dark", "moon")}</div></div></section>
 
-    <section class="card setting rise"><h3>Anchors backup</h3>
-      <p>Anchors are fingerprints of the log, kept in a separate private git repo and pushed to GitHub.</p>
+    <section class="card setting rise"><h3>Safety copy <span class="faint">(anchors)</span></h3>
+      <p>A fingerprint of your agents' record, kept in a private GitHub repo. Later it proves nobody rewrote the record.</p>
       <div class="setting-body">
         <div class="field"><label for="anchors-repo">Anchors repo folder</label>
           <div class="input-row"><input class="input mono" id="anchors-repo" value="${esc(s.anchors_repo)}" spellcheck="false">
@@ -842,8 +896,8 @@ async function renderSettings(el, token) {
         <p class="faint">Saved in config.local.toml, so the Claude Code hook uses the same folder.</p>
       </div></section>
 
-    <section class="card setting rise"><h3>Signed entries</h3>
-      <p>Each new entry is signed with a key kept on this PC. Its public half goes in the anchors repo, and checks use that copy.</p>
+    <section class="card setting rise"><h3>Stamp on every page <span class="faint">(signing)</span></h3>
+      <p>This PC puts a secret stamp on each new entry. Entries added any other way stand out.</p>
       <div class="setting-body">
         <div class="note" id="signing-line">${icon(s.signing.on ? "pen" : "info", "sm")}<span>${esc(s.signing.text)}</span></div>
         ${s.signing.can ? `<div class="backup-row"><button class="btn" data-action="fix" data-fix="signing">${icon("pen")}${s.signing.on ? "Add the key to the anchors repo" : "Turn on signing"}</button></div>` : ""}
@@ -853,12 +907,13 @@ async function renderSettings(el, token) {
       </div></section>
 
     <section class="card setting rise"><h3>Reviewers</h3>
-      <p>Each person who signs off gets their own key, locked to their Windows account. Their sign-offs are signed with it, and checks use the list in the anchors repo.</p>
+      <p>The people who approve your agents' work. Each one gets their own stamp, locked to their Windows account, so an approval shows who really gave it.</p>
       <div class="setting-body" id="reviewers-body">${reviewersBody(s)}</div></section>
 
     <section class="card setting rise"><h3>Help</h3>
       <div class="setting-body"><div class="input-row">
         <button class="btn" data-action="welcome">${icon("sparkle")}Show the welcome tour</button>
+        <button class="btn" data-action="words">${icon("book")}What do these words mean?</button>
         <button class="btn" data-action="classic">${icon("monitor")}Open the classic app</button></div></div></section>
 
     <section class="card setting rise"><h3>About</h3>
@@ -872,13 +927,33 @@ async function renderSettings(el, token) {
 
 /* --- Welcome ---------------------------------------------------------------------------------- */
 const WELCOME = [
-  ["book", "What it does", "A log your AI agents can't rewrite",
-   "Every time Claude Code or one of your own agents acts, the app writes it down. Each entry is sealed to the one before it, so a later edit shows up."],
-  ["list-check", "How it checks", "Six plain rules, checked for you",
-   "Each session is checked: did it stay in its folder, avoid risky deletes, use only approved websites, keep passwords out of the log, and more."],
-  ["pen", "What you do", "Review, sign off, back up",
-   "Open a session, read its report and sign off. Now and then, push the anchors to GitHub so there's a copy off this PC."],
+  ["book", "What it does", "A diary of everything your AI agents do",
+   "Every time Claude Code or another agent does something, the app writes it down. Nobody can secretly change a page: the app would notice."],
+  ["shield", "Who checks it", "A built-in auditor reads it for you",
+   "It checks every job against six simple rules, then tells you in plain words what's fine, what to look at, and what it would do."],
+  ["list-check", "What you do", "Follow the to-do list on Home",
+   "Open each job, read the auditor's notes, and sign it off. When Home says so, press Back up now. That's it."],
 ];
+
+const WORDS = [
+  ["Session", "One job an agent did, from start to finish."],
+  ["The auditor", "The part of the app that reads the record and tells you what it thinks. It uses fixed rules, not AI, so it says the same thing every time."],
+  ["Sign off", "You saying \u201cI checked this.\u201d You approve it, approve it with exceptions, or reject it. Your answer is saved in the record too."],
+  ["Exception", "Something one of the six rules flagged. It doesn't always mean something is wrong, just \u201clook at this\u201d."],
+  ["The six rules", "Nothing in the record changed. Every action finished. It stayed in its folder. No risky deletes. Only approved websites. No passwords left in the record."],
+  ["Safety copy (anchor)", "A fingerprint of the record kept in a separate place. If someone rewrites the record later, it won't match."],
+  ["Back up now", "Makes a safety copy of anything new, gets a date stamp, and sends it to your private GitHub."],
+  ["Date stamp (timestamp)", "A trusted company confirms when your safety copy existed, so nobody can pretend it was made earlier."],
+  ["Stamp (signing)", "A secret only this PC has. It marks every entry it writes, so entries added any other way stand out."],
+  ["Reviewer key", "Your own stamp for sign-offs, so everyone can tell an approval really came from you."],
+  ["Report", "A summary of one session you can read, print or save as a PDF."],
+];
+
+function openWords() {
+  openModal(`<div class="modal-head"><h2>What do these words mean?</h2></div>
+    <div class="modal-body"><dl class="words">${WORDS.map(([w, m]) => `<dt>${esc(w)}</dt><dd>${esc(m)}</dd>`).join("")}</dl></div>
+    <div class="modal-foot"><button class="btn primary" data-close>Got it</button></div>`);
+}
 
 function showWelcome() {
   let step = 0;
@@ -937,6 +1012,14 @@ document.addEventListener("click", async e => {
     t.classList.toggle("open", open);
     return;
   }
+  if (a === "show-all") {
+    state.tl.open = !state.tl.open;
+    t.setAttribute("aria-expanded", state.tl.open);
+    t.querySelector("span").textContent = `${state.tl.open ? "Hide" : "Show"} everything it did`;
+    $("#all-details").classList.toggle("open", state.tl.open);
+    return;
+  }
+  if (a === "words") return openWords();
   if (a === "tl-filter") { state.tl.filter = t.dataset.filter; state.tl.shown = TL_PAGE; redrawTimeline(); return; }
   if (a === "tl-more") { state.tl.shown += TL_PAGE; redrawTimeline(); return; }
   if (a === "reload-session") {

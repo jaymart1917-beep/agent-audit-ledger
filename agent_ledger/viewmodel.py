@@ -10,6 +10,7 @@ import json
 import re
 from datetime import datetime, timezone
 
+from .advisor import card_advice, session_advice
 from .controls import EXCEPTION
 from .service import Status
 
@@ -150,24 +151,24 @@ def home_state(st: Status, now: datetime | None = None) -> dict:
     waiting = minutes_since(st.unanchored_since, now) if behind else None
     if not st.chain_ok:
         where = f" The first problem is at entry {st.first_broken_seq}." if st.first_broken_seq else ""
-        s = dict(level="red", title="Something changed in the log",
+        s = dict(code="chain", level="red", title="Something changed in the log",
                  message="An entry was edited, removed or reordered after it was written." + where
                          + " Keep a copy of the log and look at Details.",
                  action=dict(id="verify", label="Check again"))
     elif st.last_anchor_seq is None:
-        s = dict(level="amber", title="No anchors saved yet",
+        s = dict(code="no_anchor", level="amber", title="No anchors saved yet",
                  message="Anchors are fingerprints of the log kept in a separate git repo. They prove "
                          "the log wasn't rebuilt later. One is saved when a Claude Code session ends.",
                  action=BACKUP)
     elif not st.anchors_ok:
-        s = dict(level="red", title="The log doesn't match its anchors",
+        s = dict(code="anchors", level="red", title="The log doesn't match its anchors",
                  message="A fingerprint saved earlier no longer matches the log, so it was changed or "
                          "rebuilt after that anchor was saved. See Details.",
                  action=dict(id="verify", label="Check again"))
     elif not st.signatures_ok:
         unsigned = any(f.endswith(": not signed") for f in st.signature_failures)
         retired = any("which was retired after" in f for f in st.signature_failures)
-        s = dict(level="red", title="Some entries aren't signed by your key",
+        s = dict(code="signatures", level="red", title="Some entries aren't signed by your key",
                  message=("Entries have carried this PC's signature since #" + str(st.first_signed_seq)
                           + ", but " + ("some newer ones have none. Something without the key wrote them, "
                                         "or the key couldn't be read at the time." if unsigned
@@ -179,33 +180,33 @@ def home_state(st: Status, now: datetime | None = None) -> dict:
                  action=dict(id="verify", label="Check again"))
     elif not st.reviews_ok:
         self_review = any("their own account ran" in f for f in st.review_failures)
-        s = dict(level="red", title="A reviewer sign-off doesn't check out",
+        s = dict(code="reviews", level="red", title="A reviewer sign-off doesn't check out",
                  message=("A reviewer signed off a session their own Windows account ran, and independent "
                           "review is on." if self_review else
                           "A sign-off's reviewer signature is missing, doesn't match, or comes from a key "
                           "that isn't in reviewers.jsonl.") + " See Details.",
                  action=dict(id="verify", label="Check again"))
     elif not st.timestamps_ok:
-        s = dict(level="red", title="A trusted timestamp doesn't check out",
+        s = dict(code="timestamps", level="red", title="A trusted timestamp doesn't check out",
                  message="A timestamp kept with your anchors no longer matches the log, or its signature "
                          "doesn't check out. The log or the timestamp was changed after it was made. See Details.",
                  action=dict(id="verify", label="Check again"))
     elif st.missing_triggers:
-        s = dict(level="amber", title="Write protection is off",
+        s = dict(code="protect", level="amber", title="Write protection is off",
                  message="The log still checks out, but the guard that stops entries being edited was "
                          "removed. Turn it back on.",
                  action=dict(id="protect", label="Turn protection on"))
     elif waiting is not None and waiting >= UNANCHORED_GRACE_MINUTES:
         n = plural(behind, "entry", "entries")
         verb, pron = ("isn't", "it") if behind == 1 else ("aren't", "they")
-        s = dict(level="amber", title="New activity isn't anchored yet",
+        s = dict(code="unanchored", level="amber", title="New activity isn't anchored yet",
                  message=f"{n} since {friendly_when(st.unanchored_since, now)} "
                          f"{verb} covered by an anchor. Until one is saved, "
                          f"{pron} could be deleted from the end of the log without a "
                          "trace. A Claude Code session saves one when it ends.",
                  action=BACKUP)
     elif st.push.state in ("behind", "diverged"):
-        s = dict(level="amber", title="GitHub's copy doesn't match this PC",
+        s = dict(code="push_diverged", level="amber", title="GitHub's copy doesn't match this PC",
                  message="The anchors on GitHub have changes this PC doesn't have. That happens if anchors "
                          "were pushed from another computer, or if the GitHub copy was rewritten. Compare "
                          "the two before you push.",
@@ -214,34 +215,34 @@ def home_state(st: Status, now: datetime | None = None) -> dict:
         n, one = plural(st.push.ahead, "anchor"), st.push.ahead == 1
         days = int((minutes_since(st.push.oldest_unpushed, now) or 0) // 1440)
         if days >= UNPUSHED_REMIND_DAYS:
-            s = dict(level="amber", title=f"Anchors haven't been backed up for {days} days",
+            s = dict(code="push_old", level="amber", title=f"Anchors haven't been backed up for {days} days",
                      message=f"Your log checks out, but {n} saved on this PC since "
                              f"{friendly_when(st.push.oldest_unpushed, now)} {'is' if one else 'are'} still not on "
                              "GitHub. Until then, the only copy is on this machine.",
                      action=BACKUP)
         else:
-            s = dict(level="amber", title="Anchors not pushed yet",
+            s = dict(code="push_ahead", level="amber", title="Anchors not pushed yet",
                      message=f"Your log checks out. {n} {'is' if one else 'are'} saved on this PC but not "
                              f"copied to GitHub yet. Back up now so there's a copy off this machine.",
                      action=BACKUP)
     elif st.push.state in ("no-upstream", "not-a-repo", "error"):
-        s = dict(level="amber", title="Anchors aren't backed up off this PC",
+        s = dict(code="no_remote", level="amber", title="Anchors aren't backed up off this PC",
                  message="Your log checks out, but the anchors folder has no GitHub copy set up, so "
                          "they only exist on this machine.",
                  action=dict(id="settings", label="Open Settings"))
     elif st.timestamps_enabled and st.timestamp_count == 0:
-        s = dict(level="amber", title="No trusted timestamp yet",
+        s = dict(code="no_timestamp", level="amber", title="No trusted timestamp yet",
                  message="Your log checks out and is backed up. A trusted timestamp adds proof from an outside "
                          "authority of when the log looked like this, which a rewrite can't fake. Back up now "
                          "gets one.",
                  action=BACKUP)
     elif st.signing_enabled and st.signing_key is None and not st.signatures_on:
-        s = dict(level="amber", title="Entries aren't signed yet",
+        s = dict(code="no_signing", level="amber", title="Entries aren't signed yet",
                  message="Your log checks out. Signing each entry with a key kept on this PC shows which "
                          "entries were written by this recorder, and flags any added some other way.",
                  action=dict(id="signing", label="Turn on signing"))
     elif st.signing_key is not None and not st.signing_key_trusted:
-        s = dict(level="amber", title="Your signing key isn't in the anchors repo",
+        s = dict(code="key_untrusted", level="amber", title="Your signing key isn't in the anchors repo",
                  message="Entries are signed with a key whose public half isn't listed with your anchors, "
                          "so its signatures can't be checked. Turn on signing again to add it.",
                  action=dict(id="signing", label="Add the key"))
@@ -252,7 +253,7 @@ def home_state(st: Status, now: datetime | None = None) -> dict:
                  if behind else "")
         ts = st.last_timestamp
         stamped = (f" {tsa_name(ts)} has timestamped it." if ts and ts.get("seq") == st.last_anchor_seq else "")
-        s = dict(level="green", title="Everything checks out",
+        s = dict(code="ok", level="green", title="Everything checks out",
                  message=f"Nothing in the log has changed since it was written, and {backed}{stamped}{extra}",
                  action=dict(id="verify", label="Check again"))
         if behind:
@@ -363,13 +364,13 @@ def session_badge(audit) -> dict:
     if current:
         concl = so.get("conclusion", "")
         tone = {"approved": "green", "approved-with-exceptions": "green", "rejected": "red"}.get(concl, "green")
-        return dict(kind="signed", tone=tone, label="Signed off",
+        return dict(kind="signed", tone=tone, label="Done",
                     sub=f"{so.get('conclusion_label', concl)} by {so.get('reviewer', 'reviewer')}")
     sub = "New activity since the last sign-off" if so else ""
     if audit.exception_count:
-        return dict(kind="exceptions", tone="amber", label="Has exceptions",
+        return dict(kind="exceptions", tone="amber", label="To review",
                     sub=sub or plural(audit.exception_count, "exception"))
-    return dict(kind="review", tone="blue", label="Needs review", sub=sub or "All checks passed")
+    return dict(kind="review", tone="blue", label="To review", sub=sub or "All checks passed")
 
 
 def session_card(audit, now: datetime | None = None) -> dict:
@@ -380,7 +381,8 @@ def session_card(audit, now: datetime | None = None) -> dict:
     return dict(id=s.session_id, name=friendly_agent(s.agent, s.session_id), agent=s.agent,
                 when=friendly_when(first, now), started=first or "", last=last or "",
                 duration=duration_text(first, last), actions=count_actions(s), prompts=prompts,
-                exceptions=audit.exception_count, badge=session_badge(audit))
+                exceptions=audit.exception_count, badge=session_badge(audit),
+                advice=card_advice([check_item(r) for r in audit.results if r.result == EXCEPTION]))
 
 
 def check_item(r, report_count: str | None = None) -> dict:
@@ -411,13 +413,15 @@ def session_detail(audit, controls_cfg: dict, report: dict, now: datetime | None
         summary.append(dict(label="AI model calls", value=str(llm)))
     summary.append(dict(label="Duration", value=duration_short(card["started"], card["last"]) or "-"))
     checks = [check_item(r) for r in audit.results]
-    return dict(card, summary=summary, checks=checks,
+    detail = dict(card, summary=summary, checks=checks,
                 passed=sum(1 for c in checks if c["ok"]), total=len(checks),
                 hosts=hosts, cwd=s.cwd or "", report=report,
                 signoffs=[dict(reviewer=x.get("reviewer", ""), conclusion=x.get("conclusion_label", ""),
                                notes=x.get("notes", ""), when=friendly_when(x.get("_ts"), now),
                                entry=x.get("_seq"), review=(reviews.by_seq.get(x.get("_seq")) if reviews else None))
                           for x in reversed(signoffs(s))])
+    detail["advice"] = session_advice(detail)
+    return detail
 
 
 # --- a failed push, in plain words -----------------------------------------------------

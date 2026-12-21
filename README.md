@@ -218,9 +218,30 @@ Recording never breaks the agent. Ledger failures go to `errors.log`, and outsid
 
 ## Desktop app
 
-For everyday use there is a desktop app, so you don't need PowerShell or need to know what a hash chain is. The top of Home says in one sentence whether the log checks out, with one button that fixes the most urgent problem.
+For everyday use there is a desktop app, so you don't need PowerShell or need to know what a hash chain is. A built-in **auditor** reads the record for you and says, in plain words, what it found and what to do.
 
-![Home, with anchors waiting to be pushed (synthetic data)](docs/app-home.png)
+![Home: the auditor's to-do list (synthetic data)](docs/app-home.png)
+
+### The auditor
+
+The auditor ([agent_ledger/advisor.py](agent_ledger/advisor.py)) is a set of written rules, not an AI. It reads the same checks and findings as the reports, so the same data always gets the same advice, it costs nothing, and it works with LM Studio switched off.
+
+- **On Home** it gives one sentence ("All good", "2 things for you to do", or "Stop and look") and a short to-do list, most urgent first. Each item has one button: Back up now, Start reviewing, Turn on the stamp, or Add yourself as a reviewer. Hashes and entry numbers are under "The technical details".
+- **On each session** it gives a verdict ("Looks fine", "1 thing to look at", "Be careful"), one sentence on what the agent did, and a note for each finding. Each note says what happened, whether it matters (Important, Worth a look, Probably fine), and what to do. It ends with a suggested conclusion, which the sign-off dialog picks for you.
+
+It tells findings apart by what they mean, not just which rule they broke. Some examples:
+
+| Finding | What the auditor says |
+|---|---|
+| A file saved in the Windows Startup folder, `System32`, `.ssh` or a shell profile | Important: files there can run by themselves. Don't approve until you know why. |
+| A paste or file-sharing site, or a downloaded `.exe`, `.zip` or `.ps1` | Important: find out what was sent or fetched. |
+| `Remove-Item -Recurse .\build`, `rm -rf node_modules` | Probably fine: tidying folders that tools make again. |
+| `git push --force`, `git reset --hard` | Worth a look: check nobody's work was lost. |
+| A new website that isn't a download or paste site | Worth a look: if you trust it, add it to `allowed_domains`. |
+| An email address in the record | Probably fine. A key, token or password is Important: change it. |
+| A changed record (C1) | Don't approve: reject, and find out who changed it. |
+
+It suggests Approved when nothing was flagged, Approved with exceptions when nothing flagged is Important, and Rejected when something is, or when the record was changed. Anything it doesn't recognise still gets a note with the rule's own text. The rules and the timeline are still all there, under "Show everything it did" on each session.
 
 Install it once, then create the shortcuts:
 
@@ -238,12 +259,12 @@ The app is a local HTML page in [app_ui/](app_ui/) shown with [pywebview](https:
 
 | Page | What's on it |
 |---|---|
-| Home | The status card (green "Everything checks out"; amber for activity not anchored after an hour, anchors not pushed, a GitHub copy that doesn't match, or protection off; red "Something changed in the log"), counts of sessions to review, a Recording card, and recent sessions. Hashes, entry numbers and paths sit behind Details |
-| Sessions | One card per session with the agent's name, local time, action count and a badge: Needs review, Has exceptions or Signed off. Search and filter |
-| Session | A summary, the six checks in plain words ("Stayed in its folder") with each exception explained, a timeline of what happened, Make report and Sign off. Technical details are collapsed |
+| Home | The auditor's verdict and to-do list (green, amber for something to do, red when the record doesn't check out), counts of sessions To review and Done, a one-line recording status, and recent sessions. Hashes, entry numbers and paths sit behind "The technical details" |
+| Sessions | One card per session with the agent's name, local time, action count, To review or Done, and the auditor's verdict in a few words. Search and filter |
+| Session | The auditor's notes and suggestion, and Sign off. "Show everything it did" opens the report line, Make report, a summary, the six rules in plain words with each exception, and the timeline |
 | Reports | Reports you've made, newest first |
 | Report | A report read inside the app: section links, PASS/EXCEPTION in color, a warning with Make it again when the session changed after the report was made, Sign off, Save as PDF and Open file |
-| Settings | Theme (follows Windows by default) and the anchors repo folder, saved to `config.local.toml` so the hook uses it too |
+| Settings | A setup checklist (safety copy on GitHub, stamp on, you're a reviewer), theme, the anchors repo folder (saved to `config.local.toml` so the hook uses it too), signing, reviewers, and "What do these words mean?" |
 
 **Reports open inside the app.** Make report goes straight to the report. The app turns the report's Markdown into HTML itself ([agent_ledger/mdview.py](agent_ledger/mdview.py), standard library only): only the subset the reports use, and every bit of text is escaped, so a command or an AI summary in a report can't add markup to the page. **Save as PDF** prints the report with WebView2 to `reports/<name>.pdf` and opens it. The PDF is always light, even when the app is dark. Open file still opens the Markdown in your default app.
 
@@ -265,7 +286,7 @@ Sign-off needs a current report, just like the CLI. The dialog shows which repor
 
 ![Home in dark mode](docs/app-dark.png)
 
-The first start shows a 3-step welcome. Animations are short (150 to 250 ms) and turn off when Windows' "Animation effects" setting is off. The app only writes to the ledger when you sign off or anchor.
+The first start shows a 3-step welcome. Settings has a word list that explains session, sign-off, exception, safety copy, date stamp and stamp in a sentence each. Animations are short (150 to 250 ms) and turn off when Windows' "Animation effects" setting is off. The app only writes to the ledger when you sign off or anchor.
 
 Every color, size, font and animation time is a CSS variable in [app_ui/tokens.css](app_ui/tokens.css), with light and dark sets. Another app can link that one file and get the same look.
 
@@ -367,7 +388,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 
 ## Tests
 
-312 tests, run with `pytest`. GitHub Actions runs them on Windows with Python 3.11 and 3.14 on every push ([.github/workflows/tests.yml](.github/workflows/tests.yml)). They cover:
+323 tests, run with `pytest`. GitHub Actions runs them on Windows with Python 3.11 and 3.14 on every push ([.github/workflows/tests.yml](.github/workflows/tests.yml)). They cover:
 
 - A clean chain verifies, and the hash formula matches this README.
 - Editing a payload directly in SQLite (triggers dropped first) fails at exactly that seq. So do edits to the payload hash or the actor.
@@ -379,6 +400,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 - The desktop app's logic: status, push status and pushing against a local bare repo, sessions, report and sign-off. A smoke test opens the classic window and checks it loads.
 - The new app's plain-English layer: every status-card state and its priority, session badges, friendly names and times, push-failure explanations, the Recording card, the session timeline (pairing, flags, redaction), the change check behind auto-refresh, Back up now (each step, leftover commits, no GitHub remote, GitHub ahead, a failed push, refusing a public folder), the report preview (the Markdown subset, escaping of anything that looks like HTML, stale reports), and the Python API called with no window, including friendly errors and that reports can only be opened, previewed or saved as PDF from `reports/`.
 - Trusted timestamps: real tokens from DigiCert, Sectigo, FreeTSA and SSL.com (RSA, P-256 and P-384) check out; an edited date, signature or hash fails; the request encoding; a replayed reply with the wrong nonce; failing over to the next authority; Back up now committing the token, and still backing up when no authority answers. No test reaches the network: a guard in `conftest.py` blocks any host but localhost.
+- The auditor: each kind of finding (autostart folders, paste sites, downloads, generated-folder cleanup, force pushes, secrets, a changed record), the verdicts and suggested conclusions, the Home to-do order, words for every Home state, and a note even for text it doesn't recognise.
 - Reviewers: the hook records who ran a session, only on session start; reviewer keys listed once and names kept apart; signed sign-offs naming the reviewer from the key; independent review refusing your own session and flagging an earlier self-review; tampered, unlisted, renamed and missing reviewer signatures caught; the review_signatures table's triggers; the report's reviewer rows; Back up now committing the reviewer list.
 - Signed entries: RFC 8032 vectors; tampered, malleable and wrong-key signatures rejected; the key file encrypted with DPAPI and refused when damaged; the signatures table's triggers; unsigned, unknown-key and edited entries caught; the check cache skipping checked rows but not changes to them; replacing the key (old signatures stay valid, a leaked old key signing later is caught, a running program reloads the new key, an entry written mid-switch waits and gets the new key); a hook entry signed end to end; Back up now committing the public key. Tests never touch the real key: `conftest.py` points every test at a temporary one.
 - Checking with GitHub: a push from another clone shows as behind after a fetch, and as diverged once this PC also has a new anchor.
@@ -422,6 +444,7 @@ agent_ledger/
   anchor.py      write anchors, commit them in their own repo
   timestamp.py   RFC 3161 timestamps: request, DER parsing, signature and chain checks
   signing.py     Ed25519 signed entries: the algorithm, the DPAPI-protected key, verification
+  advisor.py     the built-in auditor: plain findings, advice and a suggested conclusion (rules, no AI)
   reviewers.py   reviewer keys, reviewers.jsonl, signed sign-offs and separation of duties
   identity.py    the opaque account id recorded at session start
   mdview.py      Markdown to escaped HTML for the report preview

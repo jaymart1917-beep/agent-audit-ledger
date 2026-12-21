@@ -106,7 +106,7 @@ def test_session_cards_and_badges(synthetic, tmp_path):
     clean, exc, claim = (cards["synthetic-clean-0001"], cards["synthetic-exceptions-0002"],
                          cards["synthetic-claimcheck-0003"])
     assert clean["name"] == "Claude Code" and claim["name"] == "Claim Verifier"
-    assert clean["badge"]["kind"] == "review" and clean["badge"]["label"] == "Needs review"
+    assert clean["badge"]["kind"] == "review" and clean["badge"]["label"] == "To review" and clean["advice"] == {"verdict": "fine", "text": "Looks fine"}
     assert exc["badge"]["kind"] == "exceptions" and exc["exceptions"] == 7
     assert exc["actions"] == 8 and exc["prompts"] == 1 and exc["when"].startswith("Today, ")
     assert claim["actions"] >= 4                       # wrapper events count as actions
@@ -116,7 +116,7 @@ def test_session_cards_and_badges(synthetic, tmp_path):
     service.sign_off("synthetic-clean-0001", "Pat", "approved", "", rep.path, cfg=synthetic)
     audit, _ = service.audit_one("synthetic-clean-0001", cfg=synthetic)
     b = vm.session_badge(audit)
-    assert (b["kind"], b["label"], b["sub"]) == ("signed", "Signed off", "Approved by Pat")
+    assert (b["kind"], b["label"], b["sub"]) == ("signed", "Done", "Approved by Pat")
     assert service.report_state(audit, out)["state"] == "current"
 
 

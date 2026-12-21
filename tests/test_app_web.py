@@ -50,7 +50,8 @@ def test_boot_home_and_sessions(api):
     assert {r["label"] for r in home["recording"]["rows"]} >= {"Claude Code", "Claim Verifier", "Hooks set up in"}
     checked = ok(api.home(True))                     # no anchors repo: the check fails quietly
     assert checked["remote"]["checked"] is True and checked["remote"]["ok"] is False
-    assert home["total"] == 3 and home["counts"] == {"review": 1, "exceptions": 2, "signed": 0}
+    assert home["total"] == 3 and home["counts"] == {"review": 1, "exceptions": 2, "signed": 0, "needs": 3}
+    assert home["advice"]["todos"][0]["id"] in ("no_anchor", "unanchored") and any(t["id"] == "review" for t in home["advice"]["todos"])
     names = {c["id"]: c["name"] for c in ok(api.sessions())}
     assert names["synthetic-claimcheck-0003"] == "Claim Verifier"
     detail = ok(api.session("synthetic-exceptions-0002"))
