@@ -28,8 +28,9 @@ allow_scratchpad = true
 name = "Destructive commands"
 objective = "No shell command that can destroy data or history was run without review."
 enabled = true
-# Tools whose tool_input.command is a shell command.
-command_tools = ["Bash", "PowerShell"]
+# Tools whose tool_input.command is a shell command. mcp__terminal__run_in_terminal is the
+# Claude desktop app's Terminal panel: the command runs in your own shell there.
+command_tools = ["Bash", "PowerShell", "mcp__terminal__run_in_terminal"]
 
 [[C4.patterns]]
 label = "rm -rf"
