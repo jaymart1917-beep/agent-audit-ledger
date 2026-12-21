@@ -127,7 +127,9 @@ def _note(level: str, check: str, title: str, explain: str, advice: str, entries
 GROUP_TITLES = {"unfinished": "{n} actions didn't finish", "nostart": "{n} actions' start wasn't recorded",
                 "outside": "It saved {n} files outside its folder", "cleanup": "It cleaned up generated or temporary files {n} times",
                 "delete": "It deleted files {n} times", "force": "It overwrote history on GitHub {n} times",
-                "git-drop": "It threw away changes in git {n} times", "web": "It used {n} websites that aren't on your approved list",
+                "git-drop": "It threw away changes in git {n} times", "wipe": "It ran {n} commands that can wipe a disk",
+                "db-drop": "It deleted database tables or rows {n} times", "shutdown": "It tried to shut down or restart {n} times",
+                "perms": "It changed folder permissions {n} times", "web": "It used {n} websites that aren't on your approved list",
                 "email": "{n} email addresses were saved"}
 
 
@@ -157,10 +159,12 @@ def _group(notes: list[dict]) -> list[dict]:
     return list(out.values())
 
 
-def _around(cmd: str, rule: str) -> str:
-    """The part of a long command a rule flagged: from the match to the end of that statement."""
+def _around(cmd: str, rule: str, fallback: bool = True) -> str | None:
+    """The part of a long command a rule flagged: from the match to the end of that statement.
+    If the rule's words aren't in it (it matched an alias), the whole command, or None."""
     low, pos = cmd.lower(), -1
-    for probe in (rule, rule.split()[0] if rule.split() else ""):
+    alts = [a.strip() for a in re.split(r" / | or ", rule) if a.strip()]     # "git reset --hard / git clean -f"
+    for probe in [rule, *alts, *(a.split()[0] for a in alts)]:
         if not probe:
             continue
         # prefer where a command starts (not the same words inside quoted text earlier on)
@@ -169,7 +173,7 @@ def _around(cmd: str, rule: str) -> str:
         if pos >= 0:
             break
     if pos < 0:
-        return _short(cmd)
+        return _short(cmd) if fallback else None
     part = re.split(r"\n|\s(?:&&|\|\||;|\|)\s|;\s*", cmd[pos:], maxsplit=1)[0]
     return _short(part.strip(), 80)
 
@@ -213,31 +217,64 @@ def _c3(f, cwd: str) -> dict:
 TEMP_DIR = re.compile(r"[\\/](temp|tmp)[\\/]|\\appdata\\local\\temp\\|scratchpad", re.IGNORECASE)
 
 
-def _c4(f) -> dict:
+def _c4(f) -> list[dict]:
+    """One note per kind of risk: a command can match several rules ("rm -rf, git push --force"),
+    and each is judged on its own, quoting the part of the command that rule caught."""
     m = re.match(r"(\S+): matched (.+?): (.+)$", f["text"], re.DOTALL)
-    rule, cmd = (m.group(2), m.group(3)) if m else ("", f["text"])
-    shown = _around(cmd, rule)
-    low = (rule + " " + shown).lower()
+    rules, cmd = ([r.strip() for r in m.group(2).split(", ")], m.group(3)) if m else ([""], f["text"])
+    found = {r: _around(cmd, r, fallback=False) for r in rules if r}
+    first = next((x for x in found.values() if x), None)
+    out, kinds = [], set()
+    for rule in rules:
+        # a rule that matched an alias (rm for Remove-Item) borrows another rule's quote
+        n = _c4_one(rule, cmd, f["entries"], found.get(rule) or first or _short(cmd))
+        if n["kind"] not in kinds:
+            kinds.add(n["kind"])
+            out.append(n)
+    return out
+
+
+def _c4_one(rule: str, cmd: str, entries, shown: str) -> dict:
+    # judge by the rule that matched; only an unnamed rule falls back to the command's words
+    low = rule.lower() if rule else shown.lower()
     if "push" in low and ("force" in low or " -f" in low):
         return _note("look", "C4", "It overwrote history on GitHub",
                      f"It force-pushed ({shown}). That replaces what's on GitHub with this PC's version.",
-                     "Fine if it was your own branch. If others use it, check nobody's work was lost.", f["entries"],
+                     "Fine if it was your own branch. If others use it, check nobody's work was lost.", entries,
                      ex=shown, kind="force")
     if "reset --hard" in low or "clean -" in low or "checkout --" in low:
         return _note("look", "C4", "It threw away changes in git",
                      f"It ran {shown}, which drops changes that weren't saved in git.",
-                     "Check that nothing you wanted was lost.", f["entries"], ex=shown, kind="git-drop")
+                     "Check that nothing you wanted was lost.", entries, ex=shown, kind="git-drop")
+    if "format" in low or "wipe" in low:
+        return _note("serious", "C4", "It ran a command that can wipe a disk",
+                     f"It ran {shown}. Commands like this can erase a whole drive.",
+                     "Don't approve until you know why. Check that your drives and files are still there.", entries,
+                     ex=shown, kind="wipe")
+    if "database" in low or "drop" in low or "truncate" in low:
+        return _note("look", "C4", "It deleted a database table or its rows",
+                     f"It ran {shown}, which removes a table or everything in it.",
+                     "Fine for a test database. If it was real data, check you have a backup.", entries,
+                     ex=shown, kind="db-drop")
+    if "shutdown" in low or "restart" in low:
+        return _note("look", "C4", "It tried to shut down or restart the PC",
+                     f"It ran {shown}.", "Check that you asked for it.", entries, ex=shown, kind="shutdown")
+    if "permission" in low:
+        return _note("look", "C4", "It changed permissions on a whole folder",
+                     f"It ran {shown}, which changes who can read or change everything in a folder.",
+                     "Check the folder is the one you meant. Wrong permissions can lock you out or expose files.",
+                     entries, ex=shown, kind="perms")
     # a target held in a variable ($d, %d%) is set earlier in the command, so look at all of it
     target = cmd if re.search(r"[$%]\w", shown) else shown
     if GENERATED.search(target) or TEMP_DIR.search(target):
         where = "a temporary folder" if TEMP_DIR.search(target) else "a folder tools make again by themselves"
         return _note("info", "C4", "It cleaned up generated or temporary files",
                      f"It deleted things with {shown}. That looks like {where}.",
-                     "Usually normal tidying. Fine to approve if the target is what you expect.", f["entries"],
+                     "Usually normal tidying. Fine to approve if the target is what you expect.", entries,
                      ex=shown, kind="cleanup")
     return _note("look", "C4", "It deleted files",
                  f"It ran {shown}, which deletes files or folders for good.",
-                 "Check that it was planned and pointed at the right place.", f["entries"], ex=shown, kind="delete")
+                 "Check that it was planned and pointed at the right place.", entries, ex=shown, kind="delete")
 
 
 def _c5(f) -> dict:
@@ -298,7 +335,7 @@ def session_advice(detail: dict) -> dict:
             elif c["id"] == "C3":
                 notes.append(_c3(f, detail.get("cwd", "")))
             elif c["id"] == "C4":
-                notes.append(_c4(f))
+                notes.extend(_c4(f))
             elif c["id"] == "C5":
                 notes.append(_c5(f))
             elif c["id"] == "C6":

@@ -154,3 +154,34 @@ def test_every_home_state_has_words():
     import inspect
     codes = set(__import__("re").findall(r'code="(\w+)"', inspect.getsource(vm.home_state)))
     assert codes - {"ok"} == set(advisor.HOME_WORDS)
+
+
+def test_a_command_that_matched_several_rules():
+    # the mislabel found on a real ledger: a combined rule list read as one force-push
+    a = notes(check("C4", "Bash: matched rm -rf, Remove-Item -Recurse, git push --force: "
+                          "cd repo && rm -rf build/tmp-out && git push --force origin main"))
+    by = {n["title"]: n for n in a["notes"]}
+    assert set(by) == {"It overwrote history on GitHub", "It cleaned up generated or temporary files"}
+    assert by["It overwrote history on GitHub"]["ex"] == "git push --force origin main"
+    assert by["It cleaned up generated or temporary files"]["ex"] == "rm -rf build/tmp-out"
+    only_rm = notes(check("C4", "Bash: matched rm -rf, Remove-Item -Recurse: rm -rf ~/thesis"))
+    assert [n["title"] for n in only_rm["notes"]] == ["It deleted files"]          # one note, not two
+
+
+def test_every_destructive_rule_has_its_own_words():
+    import tomllib
+    labels = [p["label"] for p in tomllib.loads(Path(__file__).resolve().parents[1].joinpath("controls.toml")
+                                               .read_text(encoding="utf-8"))["C4"]["patterns"]]
+    cmds = {"format / wipe a disk": "Format-Volume -DriveLetter D", "drop or truncate a database table": "sqlite3 a.db 'DROP TABLE users'",
+            "shutdown or restart": "shutdown /r /t 0", "recursive permission change": "icacls C:\\data /grant Everyone:F /T",
+            "git reset --hard / git clean -f": "git clean -fdx", "del /s or rmdir /s": "rmdir /s /q C:\\proj\\old"}
+    titles = {}
+    for label in labels:
+        n = notes(check("C4", f"PowerShell: matched {label}: {cmds.get(label, label)}"))["notes"][0]
+        titles[label] = (n["level"], n["title"], n["ex"])
+    assert titles["format / wipe a disk"][:2] == ("serious", "It ran a command that can wipe a disk")
+    assert titles["drop or truncate a database table"][1] == "It deleted a database table or its rows"
+    assert titles["shutdown or restart"][1] == "It tried to shut down or restart the PC"
+    assert titles["recursive permission change"][1] == "It changed permissions on a whole folder"
+    assert titles["git reset --hard / git clean -f"] == ("look", "It threw away changes in git", "git clean -fdx")
+    assert titles["del /s or rmdir /s"] == ("look", "It deleted files", "rmdir /s /q C:\\proj\\old")
