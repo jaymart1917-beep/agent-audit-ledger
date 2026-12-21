@@ -568,3 +568,5 @@ pre.output { margin: 0; padding: var(--space-4); border-radius: var(--radius); b
 .words dt { font-weight: var(--weight-semibold); }
 .words dd { margin: 0; color: var(--text-2); }
 @media (max-width: 720px) { .todo { flex-wrap: wrap; } .todo-act { width: 100%; padding-left: 42px; } .words { grid-template-columns: 1fr; } }
+.anote-examples { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 4px; }
+.anote-examples code { font-size: var(--text-xs); overflow-wrap: anywhere; }

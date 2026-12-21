@@ -41,7 +41,7 @@ def test_risky_commands():
                     "Bash: matched git push --force: git push --force origin main",
                     "Bash: matched git reset --hard: git reset --hard HEAD~3"))
     by = {n["title"]: n["level"] for n in a["notes"]}
-    assert by == {"It cleaned up generated files": "info", "It deleted files": "look",
+    assert by == {"It cleaned up generated or temporary files": "info", "It deleted files": "look",
                   "It overwrote history on GitHub": "look", "It threw away changes in git": "look"}
     assert a["verdict"] == "look" and a["suggest"]["conclusion"] == "approved-with-exceptions"
 
@@ -61,9 +61,42 @@ def test_secrets_and_unfinished_actions():
               check("C2", "Bash call toolu_1: PreToolUse with no PostToolUse or PostToolUseFailure"))
     assert {n["title"] for n in a["notes"]} == {"An email address was saved", "An action didn't finish"}
     assert all(n["level"] == "info" for n in a["notes"]) and a["headline"] == "Mostly fine. 2 things to glance at."
+    assert advisor.card_advice([check("C6", "1 secret-shaped value(s) still present: email")])["text"] == "Mostly fine"
     key = notes(check("C6", "2 secret-shaped value(s) still present: github, password"))
     assert key["notes"][0]["level"] == "serious"
     assert "a GitHub token, a password" in key["notes"][0]["explain"] and "change" in key["notes"][0]["advice"]
+
+
+def test_repeats_become_one_note_with_examples():
+    deletes = [f"Bash: matched rm -rf: rm -rf my-tests/demo-{i}" for i in range(7)]
+    sites = [f"Bash command: h{i}.example is not on the allowlist (https://h{i}.example/x)" for i in range(3)]
+    a = notes(check("C4", *deletes), check("C5", *sites, "WebFetch: h0.example is not on the allowlist (https://h0.example/y)"),
+              check("C6", "1 secret-shaped value(s) still present: email"))
+    by = {n["title"]: n for n in a["notes"]}
+    d = by["It deleted files 7 times"]
+    assert d["count"] == 7 and d["examples"][:2] == ["rm -rf my-tests/demo-0", "rm -rf my-tests/demo-1"] and len(d["entries"]) == 7
+    assert d["explain"] == "For example: it ran rm -rf my-tests/demo-0, which deletes files or folders for good."
+    w = by["It used 3 websites that aren't on your approved list"]
+    assert w["examples"] == ["h0.example", "h1.example", "h2.example"] and w["count"] == 4
+    assert a["headline"] == "2 things to look at before you approve. 1 more is probably fine."
+    assert advisor.card_advice([check("C4", *deletes)])["text"] == "1 thing to look at"
+
+
+def test_the_flagged_part_of_a_long_command():
+    long = "Bash: matched rm -rf: sed -i 's/a/b/' README.md && git diff --stat && rm -rf build/tmp-out && ls"
+    a = notes(check("C4", long, "Bash: matched rm -rf: sed -i 's/rm -rf x/y/' NOTES.md && rm -rf dist"))
+    assert [n["title"] for n in a["notes"]] == ["It cleaned up generated or temporary files 2 times"]
+    assert a["notes"][0]["examples"] == ["rm -rf build/tmp-out", "rm -rf dist"]          # not the sed at the start
+    var = notes(check("C4", "PowerShell: matched Remove-Item -Recurse: $d = 'C:\\Users\\a\\AppData\\Local\\Temp\\x'; Remove-Item -Recurse -Force $d"))
+    assert var["notes"][0]["title"] == "It cleaned up generated or temporary files" and "temporary folder" in var["notes"][0]["explain"]
+
+
+def test_wording_for_starts_and_mentions():
+    a = notes(check("C2", "tool call t1: outcome recorded with no PreToolUse"))
+    assert a["notes"][0]["title"] == "An action's start wasn't recorded" and "tool tool" not in a["notes"][0]["explain"]
+    m = notes(check("C5", "Bash command: ts.example is not on the allowlist (http://ts.example/x)"))
+    assert m["notes"][0]["title"] == "A command mentioned a new website (ts.example)"
+    assert "can't tell whether the command actually opened it" in m["notes"][0]["explain"]
 
 
 def test_a_changed_record_is_never_approved():

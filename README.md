@@ -235,13 +235,13 @@ It tells findings apart by what they mean, not just which rule they broke. Some 
 |---|---|
 | A file saved in the Windows Startup folder, `System32`, `.ssh` or a shell profile | Important: files there can run by themselves. Don't approve until you know why. |
 | A paste or file-sharing site, or a downloaded `.exe`, `.zip` or `.ps1` | Important: find out what was sent or fetched. |
-| `Remove-Item -Recurse .\build`, `rm -rf node_modules` | Probably fine: tidying folders that tools make again. |
+| `Remove-Item -Recurse .\build`, `rm -rf node_modules` | Probably fine: tidying folders that tools make again, or temporary folders. |
 | `git push --force`, `git reset --hard` | Worth a look: check nobody's work was lost. |
 | A new website that isn't a download or paste site | Worth a look: if you trust it, add it to `allowed_domains`. |
 | An email address in the record | Probably fine. A key, token or password is Important: change it. |
 | A changed record (C1) | Don't approve: reject, and find out who changed it. |
 
-It suggests Approved when nothing was flagged, Approved with exceptions when nothing flagged is Important, and Rejected when something is, or when the record was changed. Anything it doesn't recognise still gets a note with the rule's own text. The rules and the timeline are still all there, under "Show everything it did" on each session.
+It suggests Approved when nothing was flagged, Approved with exceptions when nothing flagged is Important, and Rejected when something is, or when the record was changed. Repeats are grouped into one note with examples ("It deleted files 39 times"), and a command note quotes the part of the command the rule flagged, not the start of a long one. Anything it doesn't recognise still gets a note with the rule's own text. The rules and the timeline are still all there, under "Show everything it did" on each session.
 
 Install it once, then create the shortcuts:
 
@@ -388,7 +388,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 
 ## Tests
 
-323 tests, run with `pytest`. GitHub Actions runs them on Windows with Python 3.11 and 3.14 on every push ([.github/workflows/tests.yml](.github/workflows/tests.yml)). They cover:
+327 tests, run with `pytest`. GitHub Actions runs them on Windows with Python 3.11 and 3.14 on every push ([.github/workflows/tests.yml](.github/workflows/tests.yml)). They cover:
 
 - A clean chain verifies, and the hash formula matches this README.
 - Editing a payload directly in SQLite (triggers dropped first) fails at exactly that seq. So do edits to the payload hash or the actor.

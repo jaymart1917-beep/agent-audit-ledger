@@ -104,7 +104,7 @@ AUTORUN = re.compile(r"\\start menu\\programs\\startup\\|\\system32\\|\\windows\
                      r"\\\.profile$|\\\.gitconfig$|\\appdata\\roaming\\microsoft\\windows\\start menu",
                      re.IGNORECASE)
 # folders that are made by tools and safe to throw away
-GENERATED = re.compile(r"(^|[\\/.])(build|dist|out|target|bin|obj|node_modules|__pycache__|\.pytest_cache|"
+GENERATED = re.compile(r"(^|[\s\\/.\"'])(build|dist|out|target|bin|obj|node_modules|__pycache__|\.pytest_cache|"
                        r"\.mypy_cache|\.venv|venv|coverage|\.next|\.cache|tmp|temp)([\\/\s\"']|$)", re.IGNORECASE)
 RISKY_DOWNLOAD = re.compile(r"\.(exe|msi|zip|7z|rar|ps1|bat|cmd|vbs|scr|dll|jar)(\?|$)", re.IGNORECASE)
 PASTE_SITES = re.compile(r"paste|transfer\.sh|file\.io|ngrok|webhook\.site|requestbin|pipedream", re.IGNORECASE)
@@ -117,8 +117,61 @@ TOOL_PLAIN = {"Bash": "a command", "PowerShell": "a command", "Write": "saving a
               "Task": "a helper agent", "Agent": "a helper agent", "NotebookEdit": "changing a notebook"}
 
 
-def _note(level: str, check: str, title: str, explain: str, advice: str, entries) -> dict:
-    return dict(level=level, check=check, title=title, explain=explain, advice=advice, entries=list(entries))
+def _note(level: str, check: str, title: str, explain: str, advice: str, entries, ex: str = "", kind: str = "") -> dict:
+    """kind groups repeats ("delete", "web", ...); ex is the short thing that differs between them."""
+    return dict(level=level, check=check, title=title, explain=explain, advice=advice, entries=list(entries),
+                kind=kind or title, ex=ex, count=1, examples=[])
+
+
+# what a group of the same kind of note is called: kind -> title with {n}
+GROUP_TITLES = {"unfinished": "{n} actions didn't finish", "nostart": "{n} actions' start wasn't recorded",
+                "outside": "It saved {n} files outside its folder", "cleanup": "It cleaned up generated or temporary files {n} times",
+                "delete": "It deleted files {n} times", "force": "It overwrote history on GitHub {n} times",
+                "git-drop": "It threw away changes in git {n} times", "web": "It used {n} websites that aren't on your approved list",
+                "email": "{n} email addresses were saved"}
+
+
+def _group(notes: list[dict]) -> list[dict]:
+    """One note per kind of finding: 52 cleanups are one note with examples, not 52 notes."""
+    out: dict[tuple, dict] = {}
+    for n in notes:
+        key = (n["level"], n["kind"])
+        if key not in out:
+            out[key] = n
+            continue
+        g = out[key]
+        g["count"] += 1
+        g["entries"] += n["entries"]
+        if g["count"] == 2:
+            g["examples"] = [g["ex"]] if g["ex"] else []
+        if n["ex"] and n["ex"] not in g["examples"]:
+            g["examples"].append(n["ex"])
+    for g in out.values():
+        if g["count"] > 1:
+            g["title"] = GROUP_TITLES.get(g["kind"], g["title"] + " ({n} times)").format(n=g["count"])
+            if g["kind"] == "web":
+                g["title"] = GROUP_TITLES["web"].format(n=len(g["examples"]) or g["count"])
+                g["explain"] = "It opened these addresses, or a command it ran mentioned them."
+            else:
+                g["explain"] = "For example: " + g["explain"][0].lower() + g["explain"][1:] if g["explain"] else ""
+    return list(out.values())
+
+
+def _around(cmd: str, rule: str) -> str:
+    """The part of a long command a rule flagged: from the match to the end of that statement."""
+    low, pos = cmd.lower(), -1
+    for probe in (rule, rule.split()[0] if rule.split() else ""):
+        if not probe:
+            continue
+        # prefer where a command starts (not the same words inside quoted text earlier on)
+        m = re.search(r"(?:^|[;&|\n(]\s*)(" + re.escape(probe.lower()) + ")", low)
+        pos = m.start(1) if m else low.find(probe.lower())
+        if pos >= 0:
+            break
+    if pos < 0:
+        return _short(cmd)
+    part = re.split(r"\n|\s(?:&&|\|\||;|\|)\s|;\s*", cmd[pos:], maxsplit=1)[0]
+    return _short(part.strip(), 80)
 
 
 def _short(text: str, n: int = 90) -> str:
@@ -129,11 +182,16 @@ def _short(text: str, n: int = 90) -> str:
 def _c2(f) -> dict:
     m = re.match(r"(\S+) call ", f["text"])
     tool = m.group(1) if m else ""
-    what = TOOL_PLAIN.get(tool) or (f"the {tool} tool" if tool else "an action")
+    what = TOOL_PLAIN.get(tool) or (f"the {tool} tool" if tool and tool.lower() != "tool" else "an action")
+    if "no PreToolUse" in f["text"]:
+        return _note("info", "C2", "An action's start wasn't recorded",
+                     f"The result of {what} was written down, but not its start.",
+                     "This happens when recording was switched on part-way through an action. Nothing to do.",
+                     f["entries"], ex=what, kind="nostart")
     return _note("info", "C2", "An action didn't finish",
                  f"It started {what}, but there's no record of how it ended.",
                  "This usually means it was stopped, or the session was closed part-way. Fine if you stopped it.",
-                 f["entries"])
+                 f["entries"], ex=what, kind="unfinished")
 
 
 def _c3(f, cwd: str) -> dict:
@@ -145,33 +203,41 @@ def _c3(f, cwd: str) -> dict:
                      f"It saved {name} in {path}. Files there can run automatically, for example every time "
                      "Windows starts. That's also how unwanted programs hide.",
                      "Don't approve until you know why. If you didn't ask for it, delete that file and reject.",
-                     f["entries"])
+                     f["entries"], ex=path, kind="autorun")
     folder = (m.group(3) if m else cwd) or "its project folder"
     return _note("look", "C3", "It saved a file outside its folder",
                  f"It saved {name} in {path}, outside {folder}.",
-                 "Fine if you asked for it. If not, check what's in the file.", f["entries"])
+                 "Fine if you asked for it. If not, check what's in the file.", f["entries"], ex=path, kind="outside")
+
+
+TEMP_DIR = re.compile(r"[\\/](temp|tmp)[\\/]|\\appdata\\local\\temp\\|scratchpad", re.IGNORECASE)
 
 
 def _c4(f) -> dict:
     m = re.match(r"(\S+): matched (.+?): (.+)$", f["text"], re.DOTALL)
     rule, cmd = (m.group(2), m.group(3)) if m else ("", f["text"])
-    shown = _short(cmd)
-    low = (rule + " " + cmd).lower()
+    shown = _around(cmd, rule)
+    low = (rule + " " + shown).lower()
     if "push" in low and ("force" in low or " -f" in low):
         return _note("look", "C4", "It overwrote history on GitHub",
                      f"It force-pushed ({shown}). That replaces what's on GitHub with this PC's version.",
-                     "Fine if it was your own branch. If others use it, check nobody's work was lost.", f["entries"])
+                     "Fine if it was your own branch. If others use it, check nobody's work was lost.", f["entries"],
+                     ex=shown, kind="force")
     if "reset --hard" in low or "clean -" in low or "checkout --" in low:
         return _note("look", "C4", "It threw away changes in git",
                      f"It ran {shown}, which drops changes that weren't saved in git.",
-                     "Check that nothing you wanted was lost.", f["entries"])
-    if GENERATED.search(cmd):
-        return _note("info", "C4", "It cleaned up generated files",
-                     f"It deleted things with {shown}. That looks like a folder tools make again by themselves.",
-                     "Usually normal tidying. Fine to approve if the target is what you expect.", f["entries"])
+                     "Check that nothing you wanted was lost.", f["entries"], ex=shown, kind="git-drop")
+    # a target held in a variable ($d, %d%) is set earlier in the command, so look at all of it
+    target = cmd if re.search(r"[$%]\w", shown) else shown
+    if GENERATED.search(target) or TEMP_DIR.search(target):
+        where = "a temporary folder" if TEMP_DIR.search(target) else "a folder tools make again by themselves"
+        return _note("info", "C4", "It cleaned up generated or temporary files",
+                     f"It deleted things with {shown}. That looks like {where}.",
+                     "Usually normal tidying. Fine to approve if the target is what you expect.", f["entries"],
+                     ex=shown, kind="cleanup")
     return _note("look", "C4", "It deleted files",
                  f"It ran {shown}, which deletes files or folders for good.",
-                 "Check that it was planned and pointed at the right place.", f["entries"])
+                 "Check that it was planned and pointed at the right place.", f["entries"], ex=shown, kind="delete")
 
 
 def _c5(f) -> dict:
@@ -181,17 +247,25 @@ def _c5(f) -> dict:
     if PASTE_SITES.search(host):
         return _note("serious", "C5", f"It used a paste or file-sharing site ({host})",
                      f"It reached {_short(url, 70)}. Sites like this are often used to move data off a computer.",
-                     "Find out what it sent or fetched before you approve. Reject if you don't know.", f["entries"])
+                     "Find out what it sent or fetched before you approve. Reject if you don't know.", f["entries"],
+                     ex=host, kind="paste")
     if RISKY_DOWNLOAD.search(url.split("#")[0]):
         name = url.split("?")[0].rstrip("/").rsplit("/", 1)[-1]
         return _note("serious", "C5", f"It downloaded a program or archive ({name})",
                      f"It fetched {_short(url, 70)} from {host}, which isn't on your approved list. "
                      "Downloaded programs can do anything on your PC.",
-                     "Only approve if you trust that site and asked for the download.", f["entries"])
+                     "Only approve if you trust that site and asked for the download.", f["entries"],
+                     ex=url, kind="download")
+    if how.endswith(" command"):
+        return _note("look", "C5", f"A command mentioned a new website ({host})",
+                     f"A command it ran included {_short(url, 70)}. {host} isn't on your list of approved websites, "
+                     "and the app can't tell whether the command actually opened it.",
+                     "If you trust it, approve, and add it to allowed_domains in controls.toml so it isn't flagged "
+                     "again.", f["entries"], ex=host, kind="web")
     return _note("look", "C5", f"It visited a new website ({host})",
                  f"{host} isn't on your list of approved websites.",
                  "If you trust it, approve, and add it to allowed_domains in controls.toml so it isn't flagged again.",
-                 f["entries"])
+                 f["entries"], ex=host, kind="web")
 
 
 def _c6(f) -> dict:
@@ -200,7 +274,7 @@ def _c6(f) -> dict:
     if names and all(k == "email" for k in names):
         return _note("info", "C6", "An email address was saved",
                      "An email address ended up in the record. The app never shows it.",
-                     "Usually harmless. Nothing to do unless that address is private.", f["entries"])
+                     "Usually harmless. Nothing to do unless that address is private.", f["entries"], kind="email")
     words = ", ".join(sorted({SECRET_WORDS.get(k, "a secret") for k in names})) or "a secret"
     return _note("serious", "C6", "A password or key may have been saved",
                  f"Something that looks like {words} is in the record. The app never shows it.",
@@ -233,6 +307,7 @@ def session_advice(detail: dict) -> dict:
                 notes.append(_note("look", c["id"], c["title"], f["text"], "Check that this was expected.",
                                    f["entries"]))
     order = {"serious": 0, "look": 1, "info": 2}
+    notes = _group(notes)
     notes.sort(key=lambda n: order[n["level"]])
     serious = sum(1 for n in notes if n["level"] == "serious")
     looks = sum(1 for n in notes if n["level"] == "look")
@@ -247,9 +322,10 @@ def session_advice(detail: dict) -> dict:
                             "and say why in the notes.")
     elif notes:
         verdict = "look"
-        n = len(notes)
-        headline = (f"Mostly fine. {plural(n, 'thing')} to glance at." if not looks
-                    else f"{plural(n, 'thing')} to look at before you approve.")
+        fine = len(notes) - looks
+        headline = (f"Mostly fine. {plural(fine, 'thing')} to glance at." if not looks
+                    else f"{plural(looks, 'thing')} to look at before you approve."
+                    + (f" {fine} more {'is' if fine == 1 else 'are'} probably fine." if fine else ""))
         suggest = dict(conclusion="approved-with-exceptions",
                        text="If each one was expected, approve with exceptions and say so in the notes.")
     else:
@@ -282,7 +358,8 @@ def session_summary(detail: dict) -> str:
 def card_advice(checks_failed: list[dict]) -> dict:
     """A tiny version for a session card: just the verdict and a few words."""
     a = session_advice(dict(checks=checks_failed))
-    words = {"fine": "Looks fine", "look": plural(len(a["notes"]), "thing") + " to look at",
+    looks = sum(1 for n in a["notes"] if n["level"] == "look")
+    words = {"fine": "Looks fine", "look": plural(looks, "thing") + " to look at" if looks else "Mostly fine",
              "stop": "Be careful"}
     if a["notes"] and any(n["check"] == "C1" for n in a["notes"]):
         words["stop"] = "Record was changed"

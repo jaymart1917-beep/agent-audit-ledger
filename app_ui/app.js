@@ -569,6 +569,13 @@ function wireTimeline() {
 const NOTE_ICON = { serious: "octagon", look: "alert", info: "info" };
 const NOTE_WORD = { serious: ["red", "Important"], look: ["amber", "Worth a look"], info: ["gray", "Probably fine"] };
 
+function noteExamples(n) {
+  if (!n.examples || !n.examples.length) return "";
+  const shown = n.examples.slice(0, 5), more = n.examples.length - shown.length;
+  return `<ul class="anote-examples">${shown.map(x => `<li><code>${esc(x)}</code></li>`).join("")}
+    ${more ? `<li class="faint">and ${more} more</li>` : ""}</ul>`;
+}
+
 function adviceCard(d) {
   const a = d.advice;
   const tone = { fine: "green", look: "amber", stop: "red" }[a.verdict];
@@ -577,7 +584,7 @@ function adviceCard(d) {
   const notes = a.notes.length ? `<ul class="anotes">${a.notes.map(n => `<li class="anote ${esc(n.level)}">
       <span class="anote-icon">${icon(NOTE_ICON[n.level], "sm")}</span>
       <div class="grow"><div class="anote-title">${esc(n.title)} <span class="badge ${NOTE_WORD[n.level][0]}">${NOTE_WORD[n.level][1]}</span></div>
-        <p class="anote-text">${esc(n.explain)}</p>
+        <p class="anote-text">${esc(n.explain)}</p>${noteExamples(n)}
         <p class="anote-advice"><strong>What to do:</strong> ${esc(n.advice)}</p></div></li>`).join("")}</ul>` : "";
   const suggest = signed
     ? `<div class="grow"><div class="suggest-label">Done</div><div>${esc(d.badge.sub)}. Sign off again only if something changed.</div></div>

@@ -263,3 +263,12 @@ def test_bad_regex_is_reported(tmp_path):
     f.write_text('[C4]\nname="x"\n[[C4.patterns]]\nlabel="broken"\nregex="(unclosed"\n', encoding="utf-8")
     with pytest.raises(ValueError, match="broken"):
         load_controls(f)
+
+
+
+def test_c5_drops_punctuation_after_a_url_in_a_command(ledger, controls):
+    s = S(ledger)
+    s.tool("Bash", {"command": "echo see http://ts.example.org; curl https://docs.claude.com/x."})
+    r = run(ledger, controls)["C5"]
+    assert [f.detail for f in r.exceptions] == [
+        "Bash command: ts.example.org is not on the allowlist (http://ts.example.org)"]

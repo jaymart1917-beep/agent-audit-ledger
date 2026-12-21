@@ -219,7 +219,7 @@ def network(s: Session, cfg: dict) -> list[tuple[list[int], str, str]]:
                 out.append((tc.seqs, v, tc.name))
     for seqs, cmd, tool in commands(s, cfg):
         for m in URL_RE.finditer(cmd):
-            out.append((seqs, m.group(0), f"{tool} command"))
+            out.append((seqs, m.group(0).rstrip(".,;:!?"), f"{tool} command"))   # "see http://a.b." 
     for e, p in s.generic:
         url = p.get("url") or p.get("base_url")
         if e.event_type in ("http_request", "llm_call") and isinstance(url, str) and URL_RE.match(url):
