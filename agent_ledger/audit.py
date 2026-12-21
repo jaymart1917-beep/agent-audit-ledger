@@ -95,8 +95,9 @@ def read_report_marker(text: str) -> dict:
 
 
 def record_signoff(led: Ledger, audit: SessionAudit, reviewer: str, conclusion: str, notes: str,
-                   report_path: Path, force: bool = False):
-    """Append a `signoff` entry bound to the exact report the reviewer read."""
+                   report_path: Path, force: bool = False, cosigner=None):
+    """Append a `signoff` entry bound to the exact report the reviewer read. With `cosigner`
+    (the reviewer's Signer) it names their key and they sign the entry itself."""
     from .canonical import sha256_hex, utc_now
 
     if conclusion not in CONCLUSIONS:
@@ -131,7 +132,9 @@ def record_signoff(led: Ledger, audit: SessionAudit, reviewer: str, conclusion: 
         "control_results": {r.id: r.result for r in audit.results},
         "exception_count": audit.exception_count,
     }
-    entry = led.append(sid, "agent-ledger", "signoff", f"reviewer:{reviewer}", payload)
+    if cosigner is not None:
+        payload["reviewer_id"] = cosigner.key_id
+    entry = led.append(sid, "agent-ledger", "signoff", f"reviewer:{reviewer}", payload, cosigner=cosigner)
     warning = ""
     if conclusion == "approved" and audit.exception_count:
         warning = (f"note: the report lists {audit.exception_count} exception(s); "

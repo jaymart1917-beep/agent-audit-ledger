@@ -56,3 +56,12 @@ timeout = 15
 # verify trusts. Override the path with AGENT_LEDGER_SIGNING_KEY.
 enabled = true
 key_path = "~/.agent-ledger/signing-key.json"
+
+[review]
+# Reviewers: each person who signs off gets their own key (Settings > Reviewers, or
+# `python -m agent_ledger reviewer add --name "..."`), kept for their Windows account.
+# Their sign-offs are signed with it and checked against reviewers.jsonl in the anchors repo.
+# independent = true: a reviewer can't sign off a session their own Windows account ran,
+# and every new sign-off must be signed with a reviewer key.
+independent = false
+key_path = "~/.agent-ledger/reviewer-key.json"

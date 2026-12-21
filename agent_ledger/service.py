@@ -15,6 +15,7 @@ from pathlib import Path
 from .anchor import _git, last_anchor
 from .config import ROOT, Config, load_config
 from .store import Ledger
+from .reviewers import my_reviewer, registered_reviewers, verify_reviews
 from .signing import read_key_info, retired_keys, trusted_keys, verify_signatures
 from .timestamp import verify_timestamps
 from .verify import verify_anchors, verify_chain
@@ -74,10 +75,18 @@ class Status:
     signing_enabled: bool = True
     signature_keys: list = field(default_factory=list)    # key ids that have signed entries
     retired_keys: dict = field(default_factory=dict)      # key id -> last seq it may sign
+    reviews_ok: bool = True
+    reviews_message: str = ""
+    review_failures: list = field(default_factory=list)
+    reviews_signed: int = 0
+    reviews_unsigned: int = 0
+    reviewers: int = 0                    # reviewers listed in the anchors repo
+    me_reviewer: dict | None = None       # this account's reviewer (public parts), if any
+    review_independent: bool = False
 
     @property
     def ok(self) -> bool:
-        return self.chain_ok and self.anchors_ok and self.timestamps_ok and self.signatures_ok
+        return self.chain_ok and self.anchors_ok and self.timestamps_ok and self.signatures_ok and self.reviews_ok
 
 
 def sig_cache_path(db_path: Path) -> Path:
@@ -102,6 +111,43 @@ def enable_signing(cfg: Config | None = None) -> dict:
     signer = create_key(key, now) if created else load_signer(key)
     add_trusted_key(cfg.anchors_path, signer, now)
     return dict(key_id=signer.key_id, created=created, key_file=str(key), keys_file=str(keys_path(cfg.anchors_path)))
+
+
+def add_reviewer(name: str, cfg: Config | None = None) -> dict:
+    """Make this Windows account a reviewer: create its reviewer key (or reuse it) and list it,
+    with `name`, in reviewers.jsonl in the anchors repo. Back up now commits and pushes it."""
+    from .canonical import utc_now
+    from .identity import account_id
+    from .reviewers import register_reviewer, registered_reviewers, reviewers_path
+    from .signing import create_key, load_signer
+    cfg = cfg or load_config()
+    name = " ".join((name or "").split())
+    if not name:
+        raise ValueError("a reviewer name is required")
+    if len(name) > 80:
+        raise ValueError("keep the reviewer name under 80 characters")
+    if cfg.reviewer_key_path is None:
+        raise RuntimeError("no reviewer key path is set")
+    refuse_public_anchors(cfg.anchors_path)
+    key = Path(cfg.reviewer_key_path)
+    created = not key.exists()
+    signer = create_key(key, utc_now()) if created else load_signer(key)
+    existing = registered_reviewers(cfg.anchors_path).get(signer.key_id)
+    if existing is None:
+        clash = [r for r in registered_reviewers(cfg.anchors_path).values() if r["name"].lower() == name.lower()]
+        if clash:
+            raise ValueError(f"there's already a reviewer called {clash[0]['name']}; pick a name that tells you apart")
+        register_reviewer(cfg.anchors_path, signer, name, account_id(), utc_now())
+    return dict(reviewer_id=signer.key_id, name=existing["name"] if existing else name, created=created,
+                already=existing is not None, key_file=str(key), reviewers_file=str(reviewers_path(cfg.anchors_path)))
+
+
+def review_check(db: Path | str | None = None, cfg: Config | None = None):
+    """verify_reviews for the whole ledger, with the trusted reviewer list from the anchors repo."""
+    from .reviewers import registered_reviewers, verify_reviews
+    cfg = cfg or load_config()
+    with _open(db, cfg) as led:
+        return verify_reviews(led.conn, registered_reviewers(cfg.anchors_path), cfg.review_independent)
 
 
 def rotate_signing_key(cfg: Config | None = None) -> dict:
@@ -212,6 +258,8 @@ def get_status(db: Path | str | None = None, cfg: Config | None = None,
         t = verify_timestamps(led.conn, anchors_path)
         keys, retired = trusted_keys(anchors_path), retired_keys(anchors_path)
         sg = verify_signatures(led.conn, keys, cache_path=sig_cache_path(led.db_path), retired=retired)
+        people = registered_reviewers(anchors_path)
+        rv = verify_reviews(led.conn, people, cfg.review_independent)
         db_path = led.db_path
         first_open = int(last.get("seq") or 0) + 1 if last else 1
         row = led.conn.execute("SELECT ts FROM entries WHERE seq >= ? ORDER BY seq LIMIT 1",
@@ -234,6 +282,9 @@ def get_status(db: Path | str | None = None, cfg: Config | None = None,
         signing_key=key_info, signing_key_trusted=bool(key_info and key_info["key_id"] in keys
                                                        and key_info["key_id"] not in retired),
         signature_keys=list(sg.keys), retired_keys=retired,
+        reviews_ok=rv.ok, reviews_message=rv.message, review_failures=list(rv.failures),
+        reviews_signed=rv.signed, reviews_unsigned=rv.unsigned, reviewers=len(people),
+        me_reviewer=my_reviewer(cfg.reviewer_key_path, anchors_path), review_independent=cfg.review_independent,
         signing_enabled=cfg.signing_enabled)
 
 
@@ -317,6 +368,7 @@ def write_report(led: Ledger, ids: list[str], scope: str, title: str, path: Path
     anchor_check = verify_anchors(led.conn, anchors_path)
     ts_check = verify_timestamps(led.conn, anchors_path)
     sig_check = verify_signatures(led.conn, trusted_keys(anchors_path), retired=retired_keys(anchors_path))
+    review = verify_reviews(led.conn, registered_reviewers(anchors_path), cfg.review_independent)
     text = model = None
     if narrative:
         try:
@@ -324,7 +376,7 @@ def write_report(led: Ledger, ids: list[str], scope: str, title: str, path: Path
         except Exception as e:   # the report must not depend on the LLM
             text, model = f"(Narrative unavailable: {e})", "none"
     md = build_report(audits, chain, anchor_check, anchors_path, controls, scope, title, text, model or "",
-                      timestamp_check=ts_check, signature_check=sig_check)
+                      timestamp_check=ts_check, signature_check=sig_check, review_check=review)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(md, encoding="utf-8", newline="\n")
@@ -364,15 +416,37 @@ def sign_off(session: str, reviewer: str, conclusion: str, notes: str = "",
     Raises ValueError or FileNotFoundError with a readable message if refused."""
     from .audit import audit_sessions, record_signoff, resolve_session
     from .controls import load_controls
-    if not reviewer.strip():
+    from .reviewers import operators, registered_reviewers
+    from .signing import load_signer
+    cfg = cfg or load_config()
+    reviewer = (reviewer or "").strip()
+    cosigner, me = None, None
+    key = Path(cfg.reviewer_key_path) if cfg.reviewer_key_path else None
+    if key is not None and key.is_file():
+        cosigner = load_signer(key)              # only this Windows account can decrypt it
+        me = registered_reviewers(cfg.anchors_path).get(cosigner.key_id)
+        if me is None:
+            raise ValueError("your reviewer key isn't in reviewers.jsonl in the anchors repo. "
+                             "Add yourself as a reviewer again (Settings > Reviewers).")
+        if reviewer and reviewer.lower() != me["name"].lower():
+            raise ValueError(f"this Windows account's reviewer key belongs to {me['name']}. "
+                             "Sign off from the reviewer's own account.")
+        reviewer = me["name"]
+    elif cfg.review_independent:
+        raise ValueError("independent review is on ([review] independent = true), so a sign-off needs a "
+                         "reviewer key. Add yourself as a reviewer first (Settings > Reviewers).")
+    if not reviewer:
         raise ValueError("reviewer name is required")
     controls = load_controls(controls_path)
     with _open(db, cfg) as led:
         sid = resolve_session(led, session)
+        if cfg.review_independent and me and me["account"] and operators(led.conn).get(sid) == me["account"]:
+            raise ValueError("your Windows account ran this session, so someone else has to sign it off "
+                             "([review] independent = true).")
         _chain, (audit,) = audit_sessions(led, [sid], controls)
         path = Path(report_path) if report_path else report_path_for(sid)
-        entry, payload, warning = record_signoff(led, audit, reviewer.strip(), conclusion, notes or "",
-                                                 path, force=force)
+        entry, payload, warning = record_signoff(led, audit, reviewer, conclusion, notes or "",
+                                                 path, force=force, cosigner=cosigner)
     return SignoffResult(entry.seq, entry.entry_hash, payload["conclusion_label"], payload["reviewer"],
                          path, payload["report_sha256"], warning)
 
@@ -597,7 +671,7 @@ class BackupResult:
 def _anchors_dirty(anchors_path: Path) -> bool:
     p = Path(anchors_path).resolve()
     r = _git(p.parent, "status", "--porcelain", "--untracked-files=all", "--", p.name, "timestamps",
-             "signing-keys.jsonl")
+             "signing-keys.jsonl", "reviewers.jsonl")
     return r.returncode == 0 and bool(r.stdout.strip())
 
 
@@ -632,9 +706,10 @@ def back_up_now(db: Path | str | None = None, cfg: Config | None = None, timeout
     committed = False
     if is_repo and cfg.anchor_git_commit and _anchors_dirty(cfg.anchors_path):
         last = last_anchor(cfg.anchors_path) or {"seq": a["seq"], "entry_hash": ""}
+        from .reviewers import reviewers_path
         from .signing import keys_path
         commit_anchor(cfg.anchors_path, last, forbidden_repo=ROOT,
-                      extra=(ts_dir(cfg.anchors_path), keys_path(cfg.anchors_path)),
+                      extra=(ts_dir(cfg.anchors_path), keys_path(cfg.anchors_path), reviewers_path(cfg.anchors_path)),
                       note=f"timestamped by {host(ts_rec['tsa_url'])}" if ts_rec else "")
         committed = True
     st = push_status(repo)

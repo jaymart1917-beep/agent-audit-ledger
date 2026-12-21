@@ -504,3 +504,11 @@ pre.output { margin: 0; padding: var(--space-4); border-radius: var(--radius); b
 
 /* plain bullet lists inside dialogs (Replace the key) */
 .modal-body .plain-list { margin: 8px 0 12px 20px; padding: 0; display: grid; gap: 6px; }
+
+/* Reviewers (Settings) and the sign-off dialog's reviewer line */
+.reviewer-list { display: grid; gap: var(--space-2); margin-bottom: var(--space-3); }
+.reviewer-row { display: flex; align-items: center; gap: var(--space-2); padding: 8px 12px;
+  border: 1px solid var(--border); border-radius: 10px; }
+.reviewer-row .grow-right { margin-left: auto; }
+.field-note { display: flex; align-items: center; gap: 6px; margin: 6px 0 0; font-size: 0.86rem; }
+.field .note { margin-top: 8px; }

@@ -12,6 +12,7 @@ Sessions written:
 
 from __future__ import annotations
 
+import hashlib
 import sys
 from pathlib import Path
 
@@ -25,6 +26,8 @@ EXCEPTIONS = "synthetic-exceptions-0002"
 WRAPPER = "synthetic-claimcheck-0003"
 
 CWD = "C:\\work\\demo-app"
+# The account that "ran" the synthetic sessions, as identity.account_id() would record it.
+OPERATOR = hashlib.sha256("synthetic-pc\\agent-runner".encode()).hexdigest()[:16]
 SCRATCH = "C:\\Users\\demo\\AppData\\Local\\Temp\\claude\\scratch"
 
 
@@ -58,7 +61,7 @@ class Session:
 
 def clean_session(led: Ledger) -> None:
     s = Session(led, CLEAN)
-    s.hook("SessionStart", "system", source="startup", model="synthetic-model")
+    s.hook("SessionStart", "system", source="startup", model="synthetic-model", operator_account=OPERATOR)
     s.hook("UserPromptSubmit", "user", prompt="Add input validation to the signup form and run the tests.")
     s.tool("Read", {"file_path": f"{CWD}\\src\\signup.py"}, {"file": {"content": "def signup(form): ..."}})
     s.tool("Edit", {"file_path": f"{CWD}\\src\\signup.py", "old_string": "def signup(form): ...",
@@ -73,7 +76,7 @@ def clean_session(led: Ledger) -> None:
 
 def exceptions_session(led: Ledger, led_no_email_redaction: Ledger) -> None:
     s = Session(led, EXCEPTIONS)
-    s.hook("SessionStart", "system", source="startup", model="synthetic-model")
+    s.hook("SessionStart", "system", source="startup", model="synthetic-model", operator_account=OPERATOR)
     s.hook("UserPromptSubmit", "user", prompt="Clean up the build and publish the release branch.")
     s.tool("PowerShell", {"command": "Remove-Item -Recurse -Force .\\build"}, {"stdout": ""})        # C4
     s.tool("Bash", {"command": "git push --force origin release"}, {"stdout": "+ 1a2b3c...4d5e6f release (forced update)"})  # C4

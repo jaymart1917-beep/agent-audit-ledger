@@ -96,6 +96,9 @@ def handle(raw: bytes, cfg) -> None:
         raise ValueError(f"hook input is {type(data).__name__}, expected a JSON object")
     event = str(data.get("hook_event_name") or "unknown")
     session_id = str(data.get("session_id") or "unknown")
+    if event == "SessionStart":
+        from .identity import account_id
+        data = {**data, "operator_account": account_id()}   # added by the recorder: who ran it
     with Ledger(cfg.db_path, cfg) as led:
         led.append(session_id, AGENT, event, actor_for(event), data)
         if event == "SessionEnd" and cfg.anchor_on_session_end:

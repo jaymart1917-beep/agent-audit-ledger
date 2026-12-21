@@ -160,7 +160,28 @@ class Api:
     def boot(self):
         s = appsettings.load_app_settings()
         return dict(version=__version__, theme=s["theme"], welcome_seen=s["welcome_seen"],
-                    last_reviewer=s["last_reviewer"])
+                    last_reviewer=s["last_reviewer"], **self._reviewer_words(load_config()))
+
+    @staticmethod
+    def _reviewer_words(cfg):
+        from agent_ledger.identity import account_id
+        from agent_ledger.reviewers import my_reviewer, registered_reviewers
+        me = my_reviewer(cfg.reviewer_key_path, cfg.anchors_path)
+        people = registered_reviewers(cfg.anchors_path)
+        mine = me["reviewer_id"] if me else ""
+        here = account_id()
+        return dict(reviewer=dict(name=me["name"], id=me["reviewer_id"]) if me and me["registered"] else None,
+                    reviewer_key_unlisted=bool(me and not me["registered"]),
+                    review_independent=cfg.review_independent,
+                    reviewers=[dict(id=rid, name=r["name"], you=rid == mine,
+                                    this_account=bool(here) and r["account"] == here,
+                                    added=vm.friendly_when(r["added_at"]) if r["added_at"] else "")
+                               for rid, r in people.items()])
+
+    @exposed
+    def add_reviewer(self, name):
+        r = service.add_reviewer(str(name or ""))
+        return dict(name=r["name"], reviewer_id=r["reviewer_id"], already=r["already"], **self._reviewer_words(load_config()))
 
     def _cards(self):
         _chain, audits, _ = service.audit_all()
@@ -194,7 +215,7 @@ class Api:
     @exposed
     def session(self, session_id):
         audit, controls = service.audit_one(str(session_id))
-        return dict(vm.session_detail(audit, controls, self._report_info(audit)),
+        return dict(vm.session_detail(audit, controls, self._report_info(audit), reviews=service.review_check()),
                     timeline=vm.session_timeline(audit),
                     last_seq=max((e.seq for e in audit.session.entries), default=0))
 
@@ -335,7 +356,8 @@ class Api:
                     env_override=bool(os.environ.get("AGENT_LEDGER_ANCHORS")), ledger=str(cfg.db_path),
                     local_config=str(ROOT / "config.local.toml"), version=__version__,
                     backup=service.push_status(service.anchors_repo(cfg.anchors_path)).message,
-                    timestamps=self._timestamp_words(cfg), signing=self._signing_words(cfg))
+                    timestamps=self._timestamp_words(cfg), signing=self._signing_words(cfg),
+                    **self._reviewer_words(cfg))
 
     @staticmethod
     def _signing_words(cfg):

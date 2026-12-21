@@ -220,7 +220,29 @@ def _exceptions(audits: list[SessionAudit]) -> list[str]:
     return lines
 
 
-def _signoff(audits: list[SessionAudit]) -> list[str]:
+INDEPENDENCE = {"yes": "Yes: the reviewer's Windows account didn't run this session",
+                "no": "No: the reviewer's own Windows account ran this session",
+                "unknown": "Unknown: the session or the reviewer has no account recorded"}
+
+
+def _review_rows(so: dict, review_check) -> list[list[str]]:
+    if review_check is None:
+        return []
+    r = review_check.by_seq.get(so["_seq"])
+    if r is None:
+        return []
+    mark = {"signed": "OK: ", "failed": "FAILED: ", "unsigned": ""}[r["state"]]
+    rows = [["Reviewer key", text(mark + r["text"])]]
+    if r.get("independent"):
+        rows.append(["Independent review", text(INDEPENDENCE[r["independent"]])])
+    return rows
+
+
+def _review_status(r) -> str:
+    return ("OK: " if r.ok else "FAILED: ") + r.message + ("" if r.ok else "; " + "; ".join(r.failures[:3]))
+
+
+def _signoff(audits: list[SessionAudit], review_check=None) -> list[str]:
     lines = ["## Reviewer sign-off", ""]
     for a in audits:
         sid = a.session.session_id
@@ -236,6 +258,7 @@ def _signoff(audits: list[SessionAudit]) -> list[str]:
                     ["Notes", text(so.get("notes", "")) or "-"],
                     ["Signed report", f"{code(so.get('report_file', ''))} sha256 {code(so.get('report_sha256', '')[:16])}"],
                     ["Ledger entry", f"seq {so['_seq']}, entry hash {code(so['_entry_hash'][:16])}"],
+                    *_review_rows(so, review_check),
                 ])
                 lines.append("")
         else:
@@ -248,10 +271,11 @@ def _signoff(audits: list[SessionAudit]) -> list[str]:
                 "Record the sign-off in the ledger, so it is chained like everything else:",
                 "",
                 "```powershell",
-                f"python -m agent_ledger signoff --session {sid} --reviewer \"Your Name\" "
+                f"python -m agent_ledger signoff --session {sid} "
                 f"--conclusion {'approved-with-exceptions' if a.exception_count else 'approved'} --notes \"...\"",
                 "```",
-                f"Conclusions: {', '.join(CONCLUSIONS)}.",
+                f"Conclusions: {', '.join(CONCLUSIONS)}. A reviewer key (`reviewer add`) signs the sign-off "
+                "with your name; without one, add `--reviewer \"Your Name\"`.",
                 "",
             ]
     return lines
@@ -262,7 +286,7 @@ def _signoff(audits: list[SessionAudit]) -> list[str]:
 def build_report(audits: list[SessionAudit], chain: VerifyResult, anchor_check: AnchorCheck | None,
                  anchors_path: Path, controls_cfg: dict, scope: str, title: str,
                  narrative: str | None = None, narrative_model: str = "", timestamp_check=None,
-                 signature_check=None) -> str:
+                 signature_check=None, review_check=None) -> str:
     last_seq = max((a.last_activity_seq for a in audits), default=0)
     entry_count = sum(len(a.session.entries) for a in audits)
     activity_count = sum(len(a.session.activity) for a in audits)
@@ -288,6 +312,8 @@ def build_report(audits: list[SessionAudit], chain: VerifyResult, anchor_check: 
         ["Anchor status", text(_anchor_status(anchor_check, anchors_path, last_seq))],
         *([["Trusted timestamp (RFC 3161)", text(_timestamp_status(timestamp_check, last_seq))]]
           if timestamp_check is not None else []),
+        *([["Reviewer sign-offs", text(_review_status(review_check))]]
+          if review_check is not None and (review_check.signed or review_check.failures) else []),
         *([["Signed entries (Ed25519)", text(_signature_status(signature_check))]]
           if signature_check is not None else []),
         ["Controls file", f"{code(Path(controls_cfg['_path']).name)} sha256 {code(controls_sha[:16])}"],
@@ -315,7 +341,7 @@ def build_report(audits: list[SessionAudit], chain: VerifyResult, anchor_check: 
         lines += [f"> {text(line)}" for line in narrative.strip().splitlines() if line.strip()]
         lines.append("")
 
-    lines += _signoff(audits)
+    lines += _signoff(audits, review_check)
     lines += ["## How to check this report", "",
               f"Every seq number above is a ledger entry. To re-verify the evidence:",
               "",

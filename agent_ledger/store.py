@@ -63,6 +63,26 @@ WHEN NEW.seq IS NOT (SELECT MAX(seq) FROM entries)
 BEGIN SELECT RAISE(ABORT, 'a signature can only be added for the newest entry, as it is written'); END;
 """
 
+# A reviewer's own signature on their sign-off entry, written in the same transaction. Created
+# with the first signed sign-off (see reviewers.py). Only a signoff entry, and only the newest.
+REVIEW_SIG_SCHEMA = """
+CREATE TABLE IF NOT EXISTS review_signatures (
+    seq         INTEGER PRIMARY KEY,  -- the signoff entry it signs
+    reviewer_id TEXT NOT NULL,        -- the reviewer's key id (reviewers.jsonl)
+    sig         TEXT NOT NULL         -- Ed25519 over the entry_hash bytes, hex
+);
+CREATE TRIGGER IF NOT EXISTS review_signatures_no_update BEFORE UPDATE ON review_signatures
+BEGIN SELECT RAISE(ABORT, 'review signatures are append-only: UPDATE is not allowed'); END;
+
+CREATE TRIGGER IF NOT EXISTS review_signatures_no_delete BEFORE DELETE ON review_signatures
+BEGIN SELECT RAISE(ABORT, 'review signatures are append-only: DELETE is not allowed'); END;
+
+CREATE TRIGGER IF NOT EXISTS review_signatures_newest_signoff BEFORE INSERT ON review_signatures
+WHEN NEW.seq IS NOT (SELECT MAX(seq) FROM entries)
+  OR (SELECT event_type FROM entries WHERE seq = NEW.seq) IS NOT 'signoff'
+BEGIN SELECT RAISE(ABORT, 'a review signature can only be added to a sign-off, as it is written'); END;
+"""
+
 COLUMNS = ("seq", "ts", "session_id", "agent", "event_type", "actor",
            "payload_json", "payload_sha256", "prev_hash", "entry_hash")
 
@@ -108,23 +128,36 @@ def connect(db_path: Path | str, busy_timeout_ms: int = 3000,
 
 TRIGGERS = ("entries_no_update", "entries_no_delete", "entries_chain_insert")
 SIG_TRIGGERS = ("signatures_no_update", "signatures_no_delete", "signatures_newest_only")
+REVIEW_SIG_TRIGGERS = ("review_signatures_no_update", "review_signatures_no_delete",
+                       "review_signatures_newest_signoff")
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
 def has_signatures(conn: sqlite3.Connection) -> bool:
-    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='signatures'").fetchone() is not None
+    return _has_table(conn, "signatures")
+
+
+def has_review_signatures(conn: sqlite3.Connection) -> bool:
+    return _has_table(conn, "review_signatures")
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
     if has_signatures(conn):
         conn.executescript(SIG_SCHEMA)
+    if has_review_signatures(conn):
+        conn.executescript(REVIEW_SIG_SCHEMA)
     conn.execute("INSERT OR IGNORE INTO meta VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
     conn.execute("INSERT OR IGNORE INTO meta VALUES ('created_at', ?)", (utc_now(),))
 
 
 def missing_triggers(conn: sqlite3.Connection) -> list[str]:
     have = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
-    wanted = TRIGGERS + (SIG_TRIGGERS if has_signatures(conn) else ())
+    wanted = (TRIGGERS + (SIG_TRIGGERS if has_signatures(conn) else ())
+              + (REVIEW_SIG_TRIGGERS if has_review_signatures(conn) else ()))
     return [t for t in wanted if t not in have]
 
 
@@ -178,7 +211,9 @@ class Ledger:
 
     # --- write path (the only one) ----------------------------------------
     def append(self, session_id: str, agent: str, event_type: str, actor: str,
-               payload=None) -> Entry:
+               payload=None, cosigner=None) -> Entry:
+        """Append one entry. `cosigner` (a reviewer's Signer) also signs it, into review_signatures:
+        the sign-off and the reviewer's signature are written together or not at all."""
         stored = prepare(payload if payload is not None else {}, self.cfg.max_field_chars,
                          self.cfg.preview_chars, self.cfg.redact_emails)
         payload_json = canonical_json(stored)
@@ -187,6 +222,9 @@ class Ledger:
         if self.signer is not None and not self._sig_table:
             self.conn.executescript(SIG_SCHEMA)          # outside the transaction: it commits
             self._sig_table = True
+
+        if cosigner is not None:
+            self.conn.executescript(REVIEW_SIG_SCHEMA)   # outside the transaction: it commits
 
         self.conn.execute("BEGIN IMMEDIATE")
         try:
@@ -206,6 +244,9 @@ class Ledger:
             if signer is not None:
                 self.conn.execute("INSERT INTO signatures (seq, key_id, sig) VALUES (?,?,?)",
                                   (seq, signer.key_id, signer.sign(h)))
+            if cosigner is not None:
+                self.conn.execute("INSERT INTO review_signatures (seq, reviewer_id, sig) VALUES (?,?,?)",
+                                  (seq, cosigner.key_id, cosigner.sign(h)))
             self.conn.execute("COMMIT")
         except BaseException:
             self.conn.execute("ROLLBACK")

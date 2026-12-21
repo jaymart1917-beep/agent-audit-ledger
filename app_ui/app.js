@@ -92,6 +92,34 @@ function openModal(html, { onClose } = {}) {
   return { el: ov, close };
 }
 
+function reviewersBody(s) {
+  const list = s.reviewers.length
+    ? `<div class="reviewer-list">${s.reviewers.map(r => `<div class="reviewer-row">${icon("pen", "sm")}
+        <strong>${esc(r.name)}</strong><span class="faint mono">${esc(r.id)}</span>
+        ${r.you ? `<span class="badge blue">You</span>` : ""}<span class="faint grow-right">${r.added ? "added " + esc(r.added) : ""}</span></div>`).join("")}</div>`
+    : `<div class="note">${icon("info", "sm")}<span>No reviewers yet.</span></div>`;
+  const add = s.reviewer ? "" : s.reviewer_key_unlisted
+    ? `<div class="note amber">${icon("alert", "sm")}<span>This account has a reviewer key that isn't in the anchors repo. Add yourself again to list it.</span></div>
+       <div class="input-row"><input class="input" id="reviewer-name" placeholder="Your name" autocomplete="name"><button class="btn" data-action="add-reviewer">${icon("pen")}Add me</button></div>`
+    : `<div class="input-row"><input class="input" id="reviewer-name" placeholder="Your name" autocomplete="name" value="${esc(state.boot.last_reviewer || "")}"><button class="btn" data-action="add-reviewer">${icon("pen")}Add me as a reviewer</button></div>`;
+  const ind = s.review_independent
+    ? "Independent review is on: nobody can sign off a session their own Windows account ran."
+    : "To require that someone other than the person who ran a session signs it off, set independent = true under [review] in config.toml.";
+  return list + add + `<p class="faint">${esc(ind)} A program running as a reviewer could still use their key, like the signing key.</p>`;
+}
+
+async function addReviewer(btn) {
+  const name = $("#reviewer-name")?.value.trim();
+  if (!name) return toast("error", "Enter your name", "It's shown on every sign-off you make.");
+  try {
+    const r = await withBusy(() => call("add_reviewer", name), btn);
+    Object.assign(state.boot, { reviewer: r.reviewer, reviewer_key_unlisted: r.reviewer_key_unlisted, reviewers: r.reviewers });
+    toast("success", r.already ? "You're already a reviewer" : "You're a reviewer",
+      `Your sign-offs are signed as ${r.name} with key ${r.reviewer_id}. Back up now copies the reviewer list to GitHub.`);
+    if (state.page === "settings") go("settings");
+  } catch (ex) { toast("error", "Couldn't add the reviewer", ex.message); }
+}
+
 function openRotateKey() {
   const m = openModal(`<div class="modal-head"><h2>Replace the signing key?</h2></div>
     <div class="modal-body">
@@ -532,7 +560,8 @@ function sessionBody(d) {
   const look = agentLook(d.name);
   const history = d.signoffs.length ? `<h2 class="section-title">Sign-offs</h2><div class="history">
     ${d.signoffs.map(s => `<div class="card history-item rise">${icon("pen")}<div class="grow">
-      <div><strong>${esc(s.conclusion)}</strong> by ${esc(s.reviewer)}</div>
+      <div><strong>${esc(s.conclusion)}</strong> by ${esc(s.reviewer)} ${reviewBadge(s.review)}</div>
+      ${s.review && s.review.state !== "unsigned" ? `<div class="faint">${esc(s.review.text)}${s.review.independent === "no" ? ". The reviewer's own account ran this session." : ""}</div>` : ""}
       <div class="muted">${esc(s.when)}</div>${s.notes ? `<p class="muted">${esc(s.notes)}</p>` : ""}</div></div>`).join("")}</div>` : "";
   return `<button class="btn ghost sm back" data-action="nav" data-page="sessions">${icon("chev-l", "sm")}All sessions</button>
     <div class="session-head rise">
@@ -623,6 +652,25 @@ function signoffReportNote(r) {
     <div><br><button class="btn sm" data-modal-report>${icon("file", "sm")}Make report now</button></div></div></div>`;
 }
 
+function signoffNameField() {
+  const me = state.boot.reviewer;
+  if (me) return `<div class="field"><label for="so-name">Reviewer</label>
+      <input class="input" id="so-name" value="${esc(me.name)}" readonly>
+      <p class="faint field-note">${icon("pen", "sm")}Signed with your reviewer key ${esc(me.id)}.</p></div>`;
+  const note = state.boot.review_independent
+    ? `<div class="note amber">${icon("alert", "sm")}<span>Independent review is on, so a sign-off needs a reviewer key. Add yourself in Settings, under Reviewers.</span></div>`
+    : `<p class="faint field-note">Not signed with a reviewer key. Add yourself in Settings, under Reviewers, so your sign-offs carry your signature.</p>`;
+  return `<div class="field"><label for="so-name">Your name</label>
+      <input class="input" id="so-name" autocomplete="name" value="${esc(state.boot.last_reviewer || "")}">${note}</div>`;
+}
+
+function reviewBadge(r) {
+  if (!r) return "";
+  const cls = { signed: "green", failed: "red", unsigned: "" }[r.state];
+  const label = { signed: "Reviewer key", failed: "Doesn't check out", unsigned: "No reviewer key" }[r.state];
+  return `<span class="badge ${cls}" title="${esc(r.text)}">${esc(label)}</span>`;
+}
+
 function openSignoff() {
   const d = state.session;
   if (!d) return;
@@ -630,8 +678,7 @@ function openSignoff() {
       <p class="muted">${esc(d.name)} · ${esc(d.when)}</p></div>
     <form class="modal-body" id="signoff-form" novalidate>
       <div id="so-report">${signoffReportNote(d.report)}</div>
-      <div class="field"><label for="so-name">Your name</label>
-        <input class="input" id="so-name" autocomplete="name" value="${esc(state.boot.last_reviewer || "")}"></div>
+      ${signoffNameField()}
       <div class="field"><label>Conclusion</label><div class="choices">
         ${CONCLUSIONS.map(([v, t, s]) => `<label class="choice"><input type="radio" name="concl" value="${v}"
           ${d.exceptions && v === "approved-with-exceptions" ? "" : ""}><div><strong>${t}</strong><span>${s}</span></div></label>`).join("")}
@@ -805,6 +852,10 @@ async function renderSettings(el, token) {
         <p class="faint">A program running as you could still read the key. A signature shows an entry was written with this PC's key, not which program wrote it.</p>
       </div></section>
 
+    <section class="card setting rise"><h3>Reviewers</h3>
+      <p>Each person who signs off gets their own key, locked to their Windows account. Their sign-offs are signed with it, and checks use the list in the anchors repo.</p>
+      <div class="setting-body" id="reviewers-body">${reviewersBody(s)}</div></section>
+
     <section class="card setting rise"><h3>Help</h3>
       <div class="setting-body"><div class="input-row">
         <button class="btn" data-action="welcome">${icon("sparkle")}Show the welcome tour</button>
@@ -907,6 +958,7 @@ document.addEventListener("click", async e => {
     return stagger($("#sessions-list"));
   }
   if (a === "rotate-key") return openRotateKey();
+  if (a === "add-reviewer") return addReviewer(t);
   if (a === "make-report") return makeReport(t).catch(() => {});
   if (a === "sign-off") return openSignoff();
   if (a === "open-report") return openReport(t.dataset.name);

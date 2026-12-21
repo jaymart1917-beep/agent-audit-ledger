@@ -3,9 +3,9 @@
     python examples/make_sample_report.py [--no-timestamp] [--no-narrative]
 
 Everything happens in a fresh temporary folder: a synthetic ledger (examples/make_synthetic.py)
-signed with a throwaway demo key, an anchor, a trusted timestamp, the report, a synthetic
-reviewer's sign-off, and the report again so it shows the sign-off. Nothing touches your
-ledger, your anchors or your signing key.
+signed with a throwaway demo key, an anchor, a trusted timestamp, the report, a sign-off by a
+synthetic reviewer with their own throwaway reviewer key, and the report again so it shows it.
+Nothing touches your ledger, your anchors or your keys.
 
 --no-timestamp   skip the RFC 3161 request (it sends only the synthetic anchor's hash to DigiCert)
 --no-narrative   skip the AI paragraph (it needs LM Studio running on localhost:1234)
@@ -45,7 +45,10 @@ def main(argv: list[str]) -> int:
         make_synthetic.build(work / "ledger.db", signer=signer)
 
         env = {**os.environ, "AGENT_LEDGER_DB": str(work / "ledger.db"), "AGENT_LEDGER_ANCHORS": str(anchors),
-               "AGENT_LEDGER_ERRORS": str(work / "errors.log"), "AGENT_LEDGER_SIGNING_KEY": str(key_path)}
+               "AGENT_LEDGER_ERRORS": str(work / "errors.log"), "AGENT_LEDGER_SIGNING_KEY": str(key_path),
+               "AGENT_LEDGER_REVIEWER_KEY": str(work / "key" / "reviewer-key.json"),
+               # the reviewer's account id is made from these: synthetic, not yours
+               "COMPUTERNAME": "synthetic-pc", "USERNAME": "synthetic-reviewer"}
 
         def cli(*args: str) -> str:
             p = subprocess.run([sys.executable, "-m", "agent_ledger", *args], cwd=ROOT, env=env,
@@ -59,11 +62,12 @@ def main(argv: list[str]) -> int:
         report = ["report", "--session", SESSION, "--out", str(reports)]
         if "--no-narrative" not in argv:
             report.append("--narrative")
+        cli("reviewer", "add", "--name", "Synthetic Reviewer")
         cli("anchor")
         if "--no-timestamp" not in argv:
             cli("timestamp")
         cli(*report)
-        cli("signoff", "--session", SESSION, "--reviewer", "Synthetic Reviewer",
+        cli("signoff", "--session", SESSION,                    # the name comes from the reviewer key
             "--conclusion", "approved-with-exceptions", "--notes", NOTES, "--report", str(reports / f"{SESSION}.md"))
         cli(*report)                                  # again, so the report shows the sign-off
         cli("verify", "--anchors")

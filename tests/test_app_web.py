@@ -232,3 +232,16 @@ def test_rotate_signing_key_api(api):
     assert r["key_id"] != r["old_key_id"]
     s = ok(api.settings())["signing"]
     assert s["key_id"] == r["key_id"] and s["rotate"] is True and "replaced 1 earlier key" in s["text"]
+
+
+def test_reviewers_api(api):
+    b = ok(api.boot())
+    assert b["reviewer"] is None and b["reviewers"] == [] and b["review_independent"] is False
+    r = ok(api.add_reviewer("Dana Reviewer"))
+    assert r["name"] == "Dana Reviewer" and r["reviewer"]["name"] == "Dana Reviewer"
+    assert [(x["name"], x["you"]) for x in r["reviewers"]] == [("Dana Reviewer", True)]
+    s = ok(api.settings())
+    assert s["reviewer"]["id"] == r["reviewer_id"] and len(s["reviewers"]) == 1
+    assert ok(api.add_reviewer("Other"))["already"] is True
+    bad = api.add_reviewer("   ")
+    assert bad["ok"] is False and "name is required" in bad["error"]

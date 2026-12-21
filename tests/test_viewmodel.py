@@ -498,3 +498,15 @@ def test_signing_after_a_key_was_replaced():
     bad = vm.home_state(status(signatures_ok=False,
                                signature_failures=["seq 9: signed by key old1, which was retired after seq 4"]), now=NOW)
     assert bad["level"] == "red" and "signed with a key you replaced" in bad["message"]
+
+
+def test_review_line():
+    assert vm.review_line(status()) == "none yet (no reviewers listed yet)"
+    assert vm.review_line(status(reviews_signed=2, reviews_unsigned=1, reviewers=2, review_independent=True)) == \
+        "2 signed with a reviewer key, 1 without one (2 reviewers listed; independent review is on)"
+    bad = vm.home_state(status(reviews_ok=False, reviews_message="1 problem(s) with reviewer sign-offs",
+                               review_failures=["seq 9: the sign-off has a reviewer signature that doesn't match the entry"]),
+                        now=NOW)
+    assert bad["level"] == "red" and "reviewers.jsonl" in bad["message"]
+    rows = {r["label"]: r["value"] for r in bad["details"]}
+    assert rows["Reviewer sign-offs"].startswith("FAILED") and rows["Review problem"].startswith("seq 9")

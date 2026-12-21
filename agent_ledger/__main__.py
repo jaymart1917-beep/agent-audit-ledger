@@ -46,9 +46,11 @@ def cmd_verify(args) -> int:
             from .signing import retired_keys, trusted_keys, verify_signatures
             sg = verify_signatures(led.conn, trusted_keys(anchors_path),      # always a full check
                                    retired=retired_keys(anchors_path))
+            from .reviewers import registered_reviewers, verify_reviews
+            rv = verify_reviews(led.conn, registered_reviewers(anchors_path), cfg.review_independent)
         else:
-            sg = None
-    ok = r.ok and (a is None or a.ok) and (t is None or t.ok) and (sg is None or sg.ok)
+            sg = rv = None
+    ok = r.ok and (a is None or a.ok) and (t is None or t.ok) and (sg is None or sg.ok) and (rv is None or rv.ok)
     if args.json:
         out = {"ok": ok, "chain_ok": r.ok, "count": r.count, "head_seq": r.head_seq,
                "head_hash": r.head_hash, "first_broken_seq": r.first_broken_seq,
@@ -60,6 +62,9 @@ def cmd_verify(args) -> int:
         if t is not None:
             out["timestamps"] = {"ok": t.ok, "checked": t.count, "failures": t.failures,
                                  "message": t.message, "latest": t.latest}
+        if rv is not None:
+            out["reviews"] = {"ok": rv.ok, "signed": rv.signed, "unsigned": rv.unsigned,
+                              "failures": list(rv.failures), "message": rv.message}
         if sg is not None:
             out["signatures"] = {"ok": sg.ok, "on": sg.enabled, "first_signed_seq": sg.first_signed,
                                  "signed": sg.signed, "keys": sg.keys, "failures": sg.failures,
@@ -92,7 +97,40 @@ def cmd_verify(args) -> int:
         print(f"Signatures: {'OK' if sg.ok else 'FAILED'} - {sg.message}")
         for f in sg.failures:
             print(f"  {f}")
+    if rv is not None:
+        print(f"Reviews: {'OK' if rv.ok else 'FAILED'} - {rv.message}")
+        for f in rv.failures:
+            print(f"  {f}")
     return 0 if ok else 1
+
+
+def cmd_reviewer(args) -> int:
+    """Reviewers: add this Windows account, or list who can sign off."""
+    from .config import load_config
+    from .reviewers import my_reviewer, registered_reviewers
+    cfg = load_config()
+    if args.action == "add":
+        from .service import add_reviewer
+        try:
+            r = add_reviewer(args.name or "", cfg)
+        except (RuntimeError, ValueError, OSError) as e:
+            print(f"Couldn't add the reviewer: {e}")
+            return 1
+        if r["already"]:
+            print(f"This Windows account is already reviewer {r['name']} (key {r['reviewer_id']}).")
+        else:
+            print(f"Added reviewer {r['name']} with key {r['reviewer_id']}: {r['key_file']}")
+            print(f"Listed in: {r['reviewers_file']}. Commit and push it with the anchors (Back up now does it).")
+        print("Your sign-offs from this account are now signed with this key.")
+        return 0
+    me = my_reviewer(cfg.reviewer_key_path, cfg.anchors_path)
+    people = registered_reviewers(cfg.anchors_path)
+    if not people:
+        print("No reviewers yet. Add yourself: python -m agent_ledger reviewer add --name \"Your Name\"")
+    for rid, r in people.items():
+        print(f"{rid}  {r['name']}  added {r['added_at'][:10]}" + ("  (you)" if me and me["reviewer_id"] == rid else ""))
+    print(f"Independent review: {'on' if cfg.review_independent else 'off'} ([review] independent in config.toml)")
+    return 0
 
 
 def cmd_keygen(args) -> int:
@@ -367,7 +405,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("verify", help="walk the hash chain; exit 1 on any problem")
     s.add_argument("--anchors", action="store_true",
                    help="also check anchors, trusted timestamps and signatures")
-    s.add_argument("--signatures", action="store_true", help="also check entry signatures")
+    s.add_argument("--signatures", action="store_true", help="also check entry and reviewer signatures")
     s.add_argument("--anchors-file", help="anchors file (default: config)")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_verify)
@@ -377,6 +415,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--commit", action="store_true",
                    help="git commit the anchors file in its repo (never this repo; never pushes)")
     s.set_defaults(func=cmd_anchor)
+
+    s = sub.add_parser("reviewer", help="add this Windows account as a reviewer, or list reviewers")
+    s.add_argument("action", choices=["add", "list"])
+    s.add_argument("--name", help="your name, for `add`")
+    s.set_defaults(func=cmd_reviewer)
 
     s = sub.add_parser("keygen", help="create this PC's Ed25519 signing key; new entries are signed")
     s.add_argument("--rotate", action="store_true",
@@ -438,7 +481,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("signoff", help="record a reviewer's sign-off as a ledger entry")
     scope_args(s, session_required=True)
-    s.add_argument("--reviewer", required=True)
+    s.add_argument("--reviewer", default="",
+                   help="your name (not needed with a reviewer key: the key's name is used)")
     s.add_argument("--conclusion", required=True, choices=["approved", "approved-with-exceptions", "rejected"])
     s.add_argument("--notes", default="")
     s.add_argument("--report", help="report file the reviewer read (default: reports/<session>.md)")

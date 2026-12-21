@@ -166,8 +166,10 @@ def session(agent: str, session_id: str | None = None, cwd: str | None = None, m
     rec = Recorder(agent, session_id, led, cfg, actor or agent, strict)
     token = _current.set(rec)
     t0 = time.perf_counter()
+    from .identity import account_id
     rec.record("session_start", {"cwd": cwd or os.getcwd(), "argv": sys.argv, "pid": os.getpid(),
-                                 "python": sys.version.split()[0], "meta": meta or {}}, actor="system")
+                                 "python": sys.version.split()[0], "meta": meta or {},
+                                 "operator_account": account_id()}, actor="system")
     status, err = "ok", None
     try:
         yield rec

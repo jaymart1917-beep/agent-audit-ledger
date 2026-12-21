@@ -399,3 +399,14 @@ def test_back_up_now_commits_the_signing_key(ledger, cfg, anchors_repo, monkeypa
     r = service.back_up_now(cfg=cfg)
     assert r.committed and r.pushed
     assert "signing-keys.jsonl" in git("ls-files", cwd=anchors_repo).stdout.split()
+
+
+def test_back_up_now_commits_the_reviewer_list(ledger, cfg, anchors_repo, monkeypatch, tmp_path):
+    _git_env(monkeypatch)
+    _fake_tsa(monkeypatch, fail=True)
+    cfg = cfg._replace(reviewer_key_path=tmp_path / "rev" / "reviewer-key.json")
+    service.add_reviewer("Dana Reviewer", cfg)
+    fill(ledger, 1)
+    r = service.back_up_now(cfg=cfg)
+    assert r.committed and r.pushed
+    assert "reviewers.jsonl" in git("ls-files", cwd=anchors_repo).stdout.split()

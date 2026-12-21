@@ -306,6 +306,30 @@ A report has a header (agent, session, period covered, entry count, head hash, c
 
 The sign-off is appended as its own ledger entry, so it is chained like everything else. It records the SHA-256 of the exact report file the reviewer read and each control's result. It is refused if the report belongs to another session, or if the session has new activity since the report was written. Conclusions are `approved`, `approved-with-exceptions` and `rejected`.
 
+### Reviewers
+
+Anyone can type a name into a sign-off. Reviewer keys make the name mean something: each person who signs off gets their own Ed25519 key, so a sign-off shows who made it and that its contents weren't changed afterwards.
+
+```powershell
+.\.venv\Scripts\python.exe -m agent_ledger reviewer add --name "Dana Reviewer"
+.\.venv\Scripts\python.exe -m agent_ledger signoff --session <id> --conclusion approved
+```
+
+Or **Add me as a reviewer** in Settings. That:
+
+- creates `~/.agent-ledger/reviewer-key.json`, encrypted for the Windows account you're signed in with. Each reviewer adds themselves from their own account, so their keys stay apart;
+- lists the reviewer's name, public key and an account id in `reviewers.jsonl` in the anchors repo. Back up now commits and pushes it, and checks trust that list.
+
+From then on, your sign-offs take your name from the key, and `--reviewer` is optional. The sign-off entry names your key, and you sign the entry itself, so the signature covers the report hash, conclusion and notes. The signature goes in its own append-only `review_signatures` table, written in the same transaction. Triggers only accept it for the newest entry, and only if that entry is a sign-off. `verify --signatures`, Home, the session page and reports all check every sign-off. A missing, wrong or unlisted reviewer signature fails, and so does a sign-off whose name doesn't match its key. Sign-offs made without a key are still accepted and shown as "No reviewer key".
+
+**Separation of duties.** Session-start entries record an `operator_account`: the first 16 hex of the SHA-256 of the PC and Windows user name, so names never reach the ledger or GitHub. With `independent = true` under `[review]` in `config.toml`:
+
+- a reviewer can't sign off a session their own account ran;
+- every new sign-off needs a reviewer key;
+- an earlier self-review is flagged, and Home turns red.
+
+Reports show **Independent review: Yes / No / Unknown** for each sign-off. Unknown means the session predates this, or the reviewer has no account recorded.
+
 `report --narrative` adds one plain-English paragraph from the local model. It is labeled as AI-generated, it only sees aggregate facts (no payloads), and it never decides a result.
 
 ## Sample report
@@ -335,14 +359,15 @@ The sign-off is appended as its own ledger entry, so it is chained like everythi
 | `sessions` | List sessions |
 | `audit [--session \| --since] [--json] [--strict]` | Test sessions against the controls |
 | `report --session \| --since [--narrative]` | Write a Markdown report to `reports/` |
-| `signoff --session --reviewer --conclusion` | Record a reviewer's sign-off in the ledger |
+| `signoff --session --conclusion [--reviewer]` | Record a reviewer's sign-off in the ledger, signed with your reviewer key if you have one |
+| `reviewer add --name` / `reviewer list` | Make this Windows account a reviewer with its own key, or list reviewers |
 | `export --session \| --since` | Write CSV and JSONL to `exports/` |
 
-Settings live in [config.toml](config.toml), with personal overrides in `config.local.toml` (gitignored). Environment overrides: `AGENT_LEDGER_DB`, `AGENT_LEDGER_ANCHORS`, `AGENT_LEDGER_ERRORS`, `AGENT_LEDGER_LLM_URL`, `AGENT_LEDGER_SIGNING_KEY`.
+Settings live in [config.toml](config.toml), with personal overrides in `config.local.toml` (gitignored). Environment overrides: `AGENT_LEDGER_DB`, `AGENT_LEDGER_ANCHORS`, `AGENT_LEDGER_ERRORS`, `AGENT_LEDGER_LLM_URL`, `AGENT_LEDGER_SIGNING_KEY`, `AGENT_LEDGER_REVIEWER_KEY`.
 
 ## Tests
 
-299 tests, run with `pytest`. GitHub Actions runs them on Windows with Python 3.11 and 3.14 on every push ([.github/workflows/tests.yml](.github/workflows/tests.yml)). They cover:
+312 tests, run with `pytest`. GitHub Actions runs them on Windows with Python 3.11 and 3.14 on every push ([.github/workflows/tests.yml](.github/workflows/tests.yml)). They cover:
 
 - A clean chain verifies, and the hash formula matches this README.
 - Editing a payload directly in SQLite (triggers dropped first) fails at exactly that seq. So do edits to the payload hash or the actor.
@@ -354,6 +379,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 - The desktop app's logic: status, push status and pushing against a local bare repo, sessions, report and sign-off. A smoke test opens the classic window and checks it loads.
 - The new app's plain-English layer: every status-card state and its priority, session badges, friendly names and times, push-failure explanations, the Recording card, the session timeline (pairing, flags, redaction), the change check behind auto-refresh, Back up now (each step, leftover commits, no GitHub remote, GitHub ahead, a failed push, refusing a public folder), the report preview (the Markdown subset, escaping of anything that looks like HTML, stale reports), and the Python API called with no window, including friendly errors and that reports can only be opened, previewed or saved as PDF from `reports/`.
 - Trusted timestamps: real tokens from DigiCert, Sectigo, FreeTSA and SSL.com (RSA, P-256 and P-384) check out; an edited date, signature or hash fails; the request encoding; a replayed reply with the wrong nonce; failing over to the next authority; Back up now committing the token, and still backing up when no authority answers. No test reaches the network: a guard in `conftest.py` blocks any host but localhost.
+- Reviewers: the hook records who ran a session, only on session start; reviewer keys listed once and names kept apart; signed sign-offs naming the reviewer from the key; independent review refusing your own session and flagging an earlier self-review; tampered, unlisted, renamed and missing reviewer signatures caught; the review_signatures table's triggers; the report's reviewer rows; Back up now committing the reviewer list.
 - Signed entries: RFC 8032 vectors; tampered, malleable and wrong-key signatures rejected; the key file encrypted with DPAPI and refused when damaged; the signatures table's triggers; unsigned, unknown-key and edited entries caught; the check cache skipping checked rows but not changes to them; replacing the key (old signatures stay valid, a leaked old key signing later is caught, a running program reloads the new key, an entry written mid-switch waits and gets the new key); a hook entry signed end to end; Back up now committing the public key. Tests never touch the real key: `conftest.py` points every test at a temporary one.
 - Checking with GitHub: a push from another clone shows as behind after a fetch, and as diverged once this PC also has a new anchor.
 
@@ -367,6 +393,7 @@ The tests never call a real model.
 - **Capture depends on the hooks being on.** If hooks are turned off or the settings file is edited, nothing is recorded for that time, and the ledger can't tell. A change to `.claude/settings.json` made while hooks are on does show up as a Write.
 - **Redaction is pattern matching.** It misses secrets it has no pattern for. Token patterns need a non-alphanumeric character before them, so a key glued to other text (`xxxsk-ant-...`) is missed. The SHA-256 kept for long outputs covers the redacted text, so it proves what was stored. It can't prove the raw original.
 - **Controls see only what is recorded.** C3 sees writes made through Claude Code's file tools. A file written by a shell command (`Set-Content`, `>`) is not detected. C5 does not see WebSearch or network calls made inside scripts. C4 is a list of regexes, and an alias or an encoded command gets past it.
+- **A reviewer key proves which Windows account signed off, not which person.** Anyone who can use that account, or a program running in it (Claude Code included), can sign as that reviewer. Separation of duties is only as good as the separation of accounts: run agents under one Windows account and review under another, or on another PC. The account id is a hash of the PC and user name, so it's only a weak guard against someone who sets those on purpose.
 - **A signature says which key, not which program.** The key is encrypted for your Windows account, which keeps it off other accounts, other machines and backups. A program running as you, Claude Code included, can still decrypt it and sign entries. Signing catches entries added without the key; it can't tell the hook from another program that has it. Replacing the key stops the old one from signing anything new. It can't make the old key's past signatures untrustworthy, because a leaked key can't be told apart from the real one before the switch. Nothing replaces keys on a schedule.
 - **Timestamps prove "no later than", and only if they're kept.** Someone who controls this PC and the GitHub account can delete the timestamps and get fresh ones for a rebuilt log, but those carry today's date. A reviewer has to notice that the timestamps are newer than they should be, or compare with an older copy of the anchors repo. Revocation of a TSA certificate isn't checked.
 - **Order and time.** Async hooks can append a fast tool's PostToolUse before its PreToolUse. C2 pairs by `tool_use_id`, so results are not affected, but the chain order can differ from the real order. `ts` is the time of writing, from the local clock. Trusted timestamps prove when the log reached an anchored state, not when each entry was written, and only as often as Back up now or `timestamp` runs.
@@ -395,6 +422,8 @@ agent_ledger/
   anchor.py      write anchors, commit them in their own repo
   timestamp.py   RFC 3161 timestamps: request, DER parsing, signature and chain checks
   signing.py     Ed25519 signed entries: the algorithm, the DPAPI-protected key, verification
+  reviewers.py   reviewer keys, reviewers.jsonl, signed sign-offs and separation of duties
+  identity.py    the opaque account id recorded at session start
   mdview.py      Markdown to escaped HTML for the report preview
   hooks.py       Claude Code hook entrypoint
   wrapper.py     session(), record(), traced_chat()

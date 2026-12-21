@@ -177,6 +177,14 @@ def home_state(st: Status, now: datetime | None = None) -> dict:
                                              "anchors repo doesn't list.")
                           + " See Details."),
                  action=dict(id="verify", label="Check again"))
+    elif not st.reviews_ok:
+        self_review = any("their own account ran" in f for f in st.review_failures)
+        s = dict(level="red", title="A reviewer sign-off doesn't check out",
+                 message=("A reviewer signed off a session their own Windows account ran, and independent "
+                          "review is on." if self_review else
+                          "A sign-off's reviewer signature is missing, doesn't match, or comes from a key "
+                          "that isn't in reviewers.jsonl.") + " See Details.",
+                 action=dict(id="verify", label="Check again"))
     elif not st.timestamps_ok:
         s = dict(level="red", title="A trusted timestamp doesn't check out",
                  message="A timestamp kept with your anchors no longer matches the log, or its signature "
@@ -279,6 +287,19 @@ def timestamp_line(st: Status) -> str:
     return line
 
 
+def review_line(st: Status) -> str:
+    if not st.reviews_ok:
+        return "FAILED: " + st.reviews_message
+    who = (f"{plural(st.reviewers, 'reviewer')} listed" if st.reviewers else "no reviewers listed yet") \
+        + ("; independent review is on" if st.review_independent else "")
+    if not (st.reviews_signed or st.reviews_unsigned):
+        return f"none yet ({who})"
+    bits = [f"{st.reviews_signed} signed with a reviewer key"] if st.reviews_signed else []
+    if st.reviews_unsigned:
+        bits.append(f"{st.reviews_unsigned} without one")
+    return ", ".join(bits) + f" ({who})"
+
+
 def signature_line(st: Status) -> str:
     if not st.signatures_ok:
         return "FAILED: " + st.signatures_message
@@ -310,12 +331,14 @@ def status_details(st: Status, behind: int) -> list[dict]:
             else " (as this PC last saw it; Check again asks GitHub)")),
         ("Trusted timestamp", timestamp_line(st)),
         ("Signed entries", signature_line(st)),
+        ("Reviewer sign-offs", review_line(st)),
         ("Ledger file", str(st.db_path)),
         ("Anchors file", str(st.anchors_path)),
     ]
     rows += [("Problem", p) for p in st.problems[:5]] + [("Anchor problem", f) for f in st.anchor_failures[:5]]
     rows += [("Timestamp problem", f) for f in st.timestamp_failures[:5]]
     rows += [("Signature problem", f) for f in st.signature_failures[:5]]
+    rows += [("Review problem", f) for f in st.review_failures[:5]]
     if st.missing_triggers:
         rows.append(("Write protection missing", ", ".join(st.missing_triggers)))
     return [dict(label=k, value=v) for k, v in rows]
@@ -371,7 +394,7 @@ def check_item(r, report_count: str | None = None) -> dict:
                 findings=[dict(text=f.detail, entries=list(f.seqs)) for f in r.exceptions])
 
 
-def session_detail(audit, controls_cfg: dict, report: dict, now: datetime | None = None) -> dict:
+def session_detail(audit, controls_cfg: dict, report: dict, now: datetime | None = None, reviews=None) -> dict:
     from .audit import signoffs
     from .controls import commands, host_of, network, writes
     s = audit.session
@@ -393,7 +416,8 @@ def session_detail(audit, controls_cfg: dict, report: dict, now: datetime | None
                 hosts=hosts, cwd=s.cwd or "", report=report,
                 signoffs=[dict(reviewer=x.get("reviewer", ""), conclusion=x.get("conclusion_label", ""),
                                notes=x.get("notes", ""), when=friendly_when(x.get("_ts"), now),
-                               entry=x.get("_seq")) for x in reversed(signoffs(s))])
+                               entry=x.get("_seq"), review=(reviews.by_seq.get(x.get("_seq")) if reviews else None))
+                          for x in reversed(signoffs(s))])
 
 
 # --- a failed push, in plain words -----------------------------------------------------
