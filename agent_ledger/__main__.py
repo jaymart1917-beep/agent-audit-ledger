@@ -43,8 +43,9 @@ def cmd_verify(args) -> int:
         else:
             t = None
         if args.anchors or args.signatures:
-            from .signing import trusted_keys, verify_signatures
-            sg = verify_signatures(led.conn, trusted_keys(anchors_path))     # always a full check
+            from .signing import retired_keys, trusted_keys, verify_signatures
+            sg = verify_signatures(led.conn, trusted_keys(anchors_path),      # always a full check
+                                   retired=retired_keys(anchors_path))
         else:
             sg = None
     ok = r.ok and (a is None or a.ok) and (t is None or t.ok) and (sg is None or sg.ok)
@@ -96,7 +97,18 @@ def cmd_verify(args) -> int:
 
 def cmd_keygen(args) -> int:
     """Create this PC's signing key and trust its public key in the anchors repo."""
-    from .service import enable_signing
+    from .service import enable_signing, rotate_signing_key
+    if args.rotate:
+        try:
+            r = rotate_signing_key()
+        except (RuntimeError, ValueError, OSError) as e:
+            print(f"Couldn't replace the signing key: {e}")
+            return 1
+        print(f"Replaced signing key {r['old_key_id']} with {r['key_id']}: {r['key_file']}")
+        print(f"Key {r['old_key_id']} is retired after seq {r['last_seq']}: its signatures up to there stay valid, "
+              "and anything it signs later is flagged.")
+        print(f"Recorded in: {r['keys_file']}. Commit and push it with the anchors (Back up now does it).")
+        return 0
     try:
         r = enable_signing()
     except (RuntimeError, ValueError, OSError) as e:
@@ -367,6 +379,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_anchor)
 
     s = sub.add_parser("keygen", help="create this PC's Ed25519 signing key; new entries are signed")
+    s.add_argument("--rotate", action="store_true",
+                   help="replace the key: the old one is retired after the newest entry")
     s.set_defaults(func=cmd_keygen)
 
     s = sub.add_parser("timestamp", help="get an RFC 3161 trusted timestamp for the newest anchor")

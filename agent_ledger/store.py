@@ -5,6 +5,7 @@ that does not extend the chain head.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 from typing import Iterator, NamedTuple
@@ -133,16 +134,27 @@ class Ledger:
         self.cfg = cfg or load_config()
         self.db_path = Path(db_path) if db_path else self.cfg.db_path
         self.conn = connect(self.db_path, self.cfg.busy_timeout_ms, check_same_thread)
-        self._signer = signer          # "auto": loaded from config on first use (reads never need it)
+        self._auto = signer == "auto"   # loaded from config on first use (reads never need it)
+        self._signer = None if self._auto else signer
         self._signer_error = ""
+        self._key_stamp = None          # the key file as last loaded: a replaced key is picked up
         self._sig_table = None
 
     @property
     def signer(self):
-        if self._signer == "auto":
-            self._signer = None
-            key = self.cfg.signing_key_path
-            if self.cfg.signing_enabled and key is not None and Path(key).is_file():
+        if not self._auto:
+            return self._signer
+        key = self.cfg.signing_key_path
+        stamp = ()
+        if self.cfg.signing_enabled and key is not None:
+            try:
+                st = os.stat(key)
+                stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+            except OSError:
+                stamp = ()
+        if stamp != self._key_stamp:
+            self._key_stamp, self._signer, self._signer_error = stamp, None, ""
+            if stamp:
                 try:                     # never lose an entry over the key: write it unsigned, and
                     from .signing import load_signer     # verify reports the unsigned entry
                     self._signer = load_signer(Path(key))
@@ -172,13 +184,17 @@ class Ledger:
         payload_json = canonical_json(stored)
         payload_sha = sha256_hex(payload_json)
         session_id, agent, event_type, actor = (str(x) for x in (session_id, agent, event_type, actor))
-        signer = self.signer
-        if signer is not None and not self._sig_table:
+        if self.signer is not None and not self._sig_table:
             self.conn.executescript(SIG_SCHEMA)          # outside the transaction: it commits
             self._sig_table = True
 
         self.conn.execute("BEGIN IMMEDIATE")
         try:
+            # Look at the key again inside the write lock: replacing the key holds this lock, so
+            # an entry is never signed with a key that was retired while we waited.
+            signer = self.signer
+            if signer is not None and not self._sig_table:
+                signer = None                            # the table appeared too late: write it unsigned
             row = self.conn.execute(
                 "SELECT seq, entry_hash FROM entries ORDER BY seq DESC LIMIT 1").fetchone()
             seq, prev = (row[0] + 1, row[1]) if row else (1, GENESIS)

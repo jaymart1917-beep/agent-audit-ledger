@@ -190,3 +190,114 @@ def test_hook_signs_with_the_configured_key(tmp_path):
     with Ledger(tmp_path / "ledger.db", signer=None) as led:
         r = signing.verify_signatures(led.conn, {key.key_id: key.public})
     assert r.ok and r.signed == 1 and not (tmp_path / "e.log").exists()
+
+
+# --- replacing the key --------------------------------------------------------------------------
+
+@pytest.fixture
+def signed_cfg(cfg, tmp_path):
+    cfg = cfg._replace(signing_key_path=tmp_path / "home" / "signing-key.json")
+    service.enable_signing(cfg)
+    return cfg
+
+
+def test_rotate_retires_the_old_key(signed_cfg, tmp_path):
+    cfg = signed_cfg
+    with Ledger(cfg.db_path, cfg) as led:
+        fill(led, 2)
+    leaked = tmp_path / "leaked-copy.json"                       # someone copied the old key file
+    leaked.write_bytes(Path(cfg.signing_key_path).read_bytes())
+    r = service.rotate_signing_key(cfg)
+    assert r["last_seq"] == 2 and r["key_id"] != r["old_key_id"]
+    assert signing.read_key_info(cfg.signing_key_path)["key_id"] == r["key_id"]
+    assert not Path(str(cfg.signing_key_path) + ".new").exists()
+    assert signing.retired_keys(cfg.anchors_path) == {r["old_key_id"]: 2}
+    assert set(signing.trusted_keys(cfg.anchors_path)) == {r["key_id"], r["old_key_id"]}
+
+    with Ledger(cfg.db_path, cfg) as led:
+        fill(led, 2)
+    st = service.get_status(cfg=cfg)
+    assert st.signatures_ok and st.signed_count == 4 and st.signing_key_trusted
+    assert sorted(st.signature_keys) == sorted([r["key_id"], r["old_key_id"]])
+
+    with Ledger(cfg.db_path, cfg, signer=signing.load_signer(leaked)) as led:   # the old key, used again
+        fill(led, 1)
+    st = service.get_status(cfg=cfg)
+    assert not st.signatures_ok
+    assert st.signature_failures == [f"seq 5: signed by key {r['old_key_id']}, which was retired after seq 2"]
+
+
+def test_a_running_ledger_picks_up_the_new_key(signed_cfg):
+    cfg = signed_cfg
+    with Ledger(cfg.db_path, cfg) as led:                        # e.g. the desktop app or the wrapper
+        fill(led, 1)
+        old = led.signer.key_id
+        r = service.rotate_signing_key(cfg)
+        fill(led, 1)
+        assert led.signer.key_id == r["key_id"] != old
+    assert service.get_status(cfg=cfg).signatures_ok
+
+
+def test_rotate_refuses_without_a_key_or_into_the_public_repo(cfg, tmp_path):
+    with pytest.raises(RuntimeError, match="turn on signing first"):
+        service.rotate_signing_key(cfg._replace(signing_key_path=tmp_path / "none.json"))
+    with pytest.raises(RuntimeError, match="turned off"):
+        service.rotate_signing_key(cfg._replace(signing_enabled=False))
+    key = tmp_path / "k" / "signing-key.json"
+    signing.create_key(key, "now")
+    public = service.ROOT / "anchors" / "pytest-should-not-exist.jsonl"
+    with pytest.raises(ValueError, match="inside this project"):
+        service.rotate_signing_key(cfg._replace(signing_key_path=key, anchors_path=public))
+    assert not signing.keys_path(public).exists()
+
+
+def test_cache_starts_over_when_a_key_is_retired(cfg, key, tmp_path):
+    cache = tmp_path / "ledger.db.sigcheck"
+    keys = {key.key_id: key.public}
+    with Ledger(cfg.db_path, cfg, signer=key) as led:
+        fill(led, 4)
+        assert signing.verify_signatures(led.conn, keys, cache).ok
+        r = signing.verify_signatures(led.conn, keys, cache, retired={key.key_id: 2})
+        assert r.failures == (f"seq 3: signed by key {key.key_id}, which was retired after seq 2",
+                              f"seq 4: signed by key {key.key_id}, which was retired after seq 2")
+
+
+def test_retired_keys_reads_only_retire_lines(tmp_path, key):
+    anchors = tmp_path / "a" / "anchors.jsonl"
+    signing.add_trusted_key(anchors, key, "now")
+    new = signing.create_key(tmp_path / "n.json", "now")
+    signing.record_rotation(anchors, key.key_id, 7, new, "now")
+    signing.record_rotation(anchors, key.key_id, 9, new, "later")     # a later, looser line doesn't widen it
+    with signing.keys_path(anchors).open("a", encoding="utf-8") as fh:
+        fh.write("not json\n" + '{"event":"retire","key_id":"x","last_seq":"3"}\n')
+    assert signing.retired_keys(anchors) == {key.key_id: 7}
+    assert set(signing.trusted_keys(anchors)) == {key.key_id, new.key_id}
+
+
+def test_an_entry_written_during_rotation_waits_and_gets_the_new_key(signed_cfg, monkeypatch):
+    import threading
+    import time
+    cfg = signed_cfg
+    with Ledger(cfg.db_path, cfg) as led:
+        fill(led, 1)
+    inside = threading.Event()
+    real_create = signing.create_key
+
+    def slow_create(path, at):                  # rotation is now holding the write lock
+        inside.set()
+        time.sleep(0.6)
+        return real_create(path, at)
+    monkeypatch.setattr(signing, "create_key", slow_create)
+
+    def writer():
+        inside.wait(5)
+        with Ledger(cfg.db_path, cfg) as led:   # like a hook firing mid-rotation
+            fill(led, 1)
+    t = threading.Thread(target=writer)
+    t.start()
+    r = service.rotate_signing_key(cfg)
+    t.join(10)
+    with Ledger(cfg.db_path, cfg, signer=None) as led:
+        rows = led.conn.execute("SELECT seq, key_id FROM signatures ORDER BY seq").fetchall()
+    assert r["last_seq"] == 1 and rows == [(1, r["old_key_id"]), (2, r["key_id"])]
+    assert service.get_status(cfg=cfg).signatures_ok

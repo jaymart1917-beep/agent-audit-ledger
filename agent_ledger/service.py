@@ -15,7 +15,7 @@ from pathlib import Path
 from .anchor import _git, last_anchor
 from .config import ROOT, Config, load_config
 from .store import Ledger
-from .signing import read_key_info, trusted_keys, verify_signatures
+from .signing import read_key_info, retired_keys, trusted_keys, verify_signatures
 from .timestamp import verify_timestamps
 from .verify import verify_anchors, verify_chain
 
@@ -72,6 +72,8 @@ class Status:
     signing_key: dict | None = None       # this PC's key file (public parts), if there is one
     signing_key_trusted: bool = False     # its public key is in the anchors repo
     signing_enabled: bool = True
+    signature_keys: list = field(default_factory=list)    # key ids that have signed entries
+    retired_keys: dict = field(default_factory=dict)      # key id -> last seq it may sign
 
     @property
     def ok(self) -> bool:
@@ -100,6 +102,41 @@ def enable_signing(cfg: Config | None = None) -> dict:
     signer = create_key(key, now) if created else load_signer(key)
     add_trusted_key(cfg.anchors_path, signer, now)
     return dict(key_id=signer.key_id, created=created, key_file=str(key), keys_file=str(keys_path(cfg.anchors_path)))
+
+
+def rotate_signing_key(cfg: Config | None = None) -> dict:
+    """Replace this PC's signing key. The old key is retired after the newest entry: its signatures
+    up to there stay valid, and anything it signs later is flagged. The old secret is overwritten.
+
+    Runs while holding the ledger's write lock, so no entry can be written (and signed with the old
+    key) between choosing the last seq and swapping the key file. Programs that already loaded the
+    old key notice the file changed and reload it (see Ledger.signer)."""
+    import os
+    from .canonical import utc_now
+    from .signing import create_key, keys_path, load_signer, record_rotation
+    cfg = cfg or load_config()
+    if not cfg.signing_enabled:
+        raise RuntimeError("signing is turned off in config.toml ([signing] enabled = false)")
+    key = Path(cfg.signing_key_path) if cfg.signing_key_path else None
+    if key is None or not key.is_file():
+        raise RuntimeError("there's no signing key to replace yet; turn on signing first")
+    refuse_public_anchors(cfg.anchors_path)
+    old = load_signer(key)                       # refuses a damaged key file
+    tmp = key.with_name(key.name + ".new")
+    with Ledger(cfg=cfg, signer=None) as led:
+        led.conn.execute("BEGIN IMMEDIATE")      # hooks wait (busy timeout) until the key is swapped
+        try:
+            last = led.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM entries").fetchone()[0]
+            now = utc_now()
+            tmp.unlink(missing_ok=True)          # left over from an interrupted rotation
+            new = create_key(tmp, now)
+            record_rotation(cfg.anchors_path, old.key_id, last, new, now)
+            os.replace(tmp, key)
+        finally:
+            led.conn.execute("ROLLBACK")         # nothing was written to the ledger
+            tmp.unlink(missing_ok=True)
+    return dict(key_id=new.key_id, old_key_id=old.key_id, last_seq=last, key_file=str(key),
+                keys_file=str(keys_path(cfg.anchors_path)))
 
 
 def anchors_repo(anchors_path: Path) -> Path:
@@ -173,8 +210,8 @@ def get_status(db: Path | str | None = None, cfg: Config | None = None,
         r = verify_chain(led.conn)
         a = verify_anchors(led.conn, anchors_path)
         t = verify_timestamps(led.conn, anchors_path)
-        keys = trusted_keys(anchors_path)
-        sg = verify_signatures(led.conn, keys, cache_path=sig_cache_path(led.db_path))
+        keys, retired = trusted_keys(anchors_path), retired_keys(anchors_path)
+        sg = verify_signatures(led.conn, keys, cache_path=sig_cache_path(led.db_path), retired=retired)
         db_path = led.db_path
         first_open = int(last.get("seq") or 0) + 1 if last else 1
         row = led.conn.execute("SELECT ts FROM entries WHERE seq >= ? ORDER BY seq LIMIT 1",
@@ -194,7 +231,9 @@ def get_status(db: Path | str | None = None, cfg: Config | None = None,
         last_timestamp=dict(t.latest, trust_words=t.latest_check.trust_words) if t.latest else None,
         signatures_ok=sg.ok, signatures_on=sg.enabled, signatures_message=sg.message,
         signature_failures=list(sg.failures), first_signed_seq=sg.first_signed, signed_count=sg.signed,
-        signing_key=key_info, signing_key_trusted=bool(key_info and key_info["key_id"] in keys),
+        signing_key=key_info, signing_key_trusted=bool(key_info and key_info["key_id"] in keys
+                                                       and key_info["key_id"] not in retired),
+        signature_keys=list(sg.keys), retired_keys=retired,
         signing_enabled=cfg.signing_enabled)
 
 
@@ -277,7 +316,7 @@ def write_report(led: Ledger, ids: list[str], scope: str, title: str, path: Path
     chain, audits = audit_sessions(led, ids, controls)
     anchor_check = verify_anchors(led.conn, anchors_path)
     ts_check = verify_timestamps(led.conn, anchors_path)
-    sig_check = verify_signatures(led.conn, trusted_keys(anchors_path))
+    sig_check = verify_signatures(led.conn, trusted_keys(anchors_path), retired=retired_keys(anchors_path))
     text = model = None
     if narrative:
         try:

@@ -92,6 +92,29 @@ function openModal(html, { onClose } = {}) {
   return { el: ov, close };
 }
 
+function openRotateKey() {
+  const m = openModal(`<div class="modal-head"><h2>Replace the signing key?</h2></div>
+    <div class="modal-body">
+      <p>This PC gets a new key, and the old one is retired at the newest entry in the log.</p>
+      <ul class="plain-list">
+        <li>Everything signed so far stays valid.</li>
+        <li>If anything signs a new entry with the old key, Home turns red. That's how you'd spot a leaked key being used.</li>
+        <li>The old key is deleted from this PC.</li>
+      </ul>
+      <p class="faint">Back up now afterwards, so GitHub has the new key and the retirement.</p></div>
+    <div class="modal-foot"><button class="btn ghost" data-close>Cancel</button>
+      <button class="btn primary" id="rotate-go">${icon("refresh")}Replace the key</button></div>`);
+  m.el.querySelector("#rotate-go").addEventListener("click", async e => {
+    try {
+      const r = await withBusy(() => call("rotate_signing_key"), e.currentTarget);
+      m.close();
+      toast("success", "Signing key replaced",
+        `New entries are signed with key ${r.key_id}. Key ${r.old_key_id} is retired after entry #${r.last_seq}. Back up now to copy this to GitHub.`);
+      if (state.page === "settings") go("settings");
+    } catch (ex) { toast("error", "Couldn't replace the key", ex.message); }
+  });
+}
+
 function showOutput(title, text) {
   openModal(`<div class="modal-head"><h2>${esc(title)}</h2></div>
     <div class="modal-body"><pre class="output">${esc(text)}</pre></div>
@@ -777,6 +800,8 @@ async function renderSettings(el, token) {
       <div class="setting-body">
         <div class="note" id="signing-line">${icon(s.signing.on ? "pen" : "info", "sm")}<span>${esc(s.signing.text)}</span></div>
         ${s.signing.can ? `<div class="backup-row"><button class="btn" data-action="fix" data-fix="signing">${icon("pen")}${s.signing.on ? "Add the key to the anchors repo" : "Turn on signing"}</button></div>` : ""}
+        ${s.signing.rotate ? `<div class="backup-row"><button class="btn" data-action="rotate-key">${icon("refresh")}Replace the key</button>
+          <span class="faint">For a key that may have leaked, or just a fresh one now and then.</span></div>` : ""}
         <p class="faint">A program running as you could still read the key. A signature shows an entry was written with this PC's key, not which program wrote it.</p>
       </div></section>
 
@@ -881,6 +906,7 @@ document.addEventListener("click", async e => {
     $("#sessions-list").innerHTML = sessionsGrid();
     return stagger($("#sessions-list"));
   }
+  if (a === "rotate-key") return openRotateKey();
   if (a === "make-report") return makeReport(t).catch(() => {});
   if (a === "sign-off") return openSignoff();
   if (a === "open-report") return openReport(t.dataset.name);

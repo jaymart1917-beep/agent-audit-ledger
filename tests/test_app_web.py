@@ -223,3 +223,12 @@ def test_enable_signing_api(api, tmp_path):
     after = ok(api.settings())["signing"]
     assert after["on"] is True and after["can"] is False and after["key_id"] == r["key_id"]
     assert ok(api.home())["state"]["details"]
+
+
+def test_rotate_signing_key_api(api):
+    ok(api.enable_signing())
+    assert ok(api.settings())["signing"]["rotate"] is True
+    r = ok(api.rotate_signing_key())
+    assert r["key_id"] != r["old_key_id"]
+    s = ok(api.settings())["signing"]
+    assert s["key_id"] == r["key_id"] and s["rotate"] is True and "replaced 1 earlier key" in s["text"]

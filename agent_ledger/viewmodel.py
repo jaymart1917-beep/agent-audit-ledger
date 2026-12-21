@@ -166,10 +166,13 @@ def home_state(st: Status, now: datetime | None = None) -> dict:
                  action=dict(id="verify", label="Check again"))
     elif not st.signatures_ok:
         unsigned = any(f.endswith(": not signed") for f in st.signature_failures)
+        retired = any("which was retired after" in f for f in st.signature_failures)
         s = dict(level="red", title="Some entries aren't signed by your key",
                  message=("Entries have carried this PC's signature since #" + str(st.first_signed_seq)
                           + ", but " + ("some newer ones have none. Something without the key wrote them, "
                                         "or the key couldn't be read at the time." if unsigned
+                                        else "some newer ones are signed with a key you replaced, so something "
+                                             "still has the old key." if retired
                                         else "some signatures don't check out, or come from a key your "
                                              "anchors repo doesn't list.")
                           + " See Details."),
@@ -285,6 +288,9 @@ def signature_line(st: Status) -> str:
             return f"key {key['key_id']} is ready; the next entry will be the first signed"
         return "off. Turn on signing in Settings" if st.signing_enabled else "turned off in config ([signing])"
     who = f"key {key['key_id']}" if key else "a key this PC doesn't have"
+    older = [k for k in st.signature_keys if not key or k != key["key_id"]]
+    if key and older:
+        who += f" (before that, {plural(len(older), 'replaced key')})"
     return (f"since #{st.first_signed_seq}, by {who}; {plural(st.signed_count, 'signature')} "
             f"{'checks' if st.signed_count == 1 else 'check'} out")
 

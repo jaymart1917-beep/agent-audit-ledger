@@ -501,3 +501,6 @@ pre.output { margin: 0; padding: var(--space-4); border-radius: var(--radius); b
   .md-table { overflow: visible !important; }
   .md pre.md-code { white-space: pre-wrap !important; overflow: visible !important; overflow-wrap: anywhere; }
 }
+
+/* plain bullet lists inside dialogs (Replace the key) */
+.modal-body .plain-list { margin: 8px 0 12px 20px; padding: 0; display: grid; gap: 6px; }

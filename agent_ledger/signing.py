@@ -267,6 +267,37 @@ def add_trusted_key(anchors_path: Path, signer: Signer, created_at: str, label: 
         fh.write(json.dumps(rec, sort_keys=True, separators=(",", ":")) + "\n")
 
 
+def retired_keys(anchors_path: Path) -> dict[str, int]:
+    """key_id -> the last seq it may sign, from "retire" lines. Its signatures up to there stay valid."""
+    out: dict[str, int] = {}
+    p = keys_path(anchors_path)
+    if p.is_file():
+        for line in p.read_text(encoding="utf-8").splitlines():
+            try:
+                d = json.loads(line)
+                if d.get("event") == "retire" and isinstance(d.get("last_seq"), int):
+                    kid = str(d["key_id"])
+                    out[kid] = min(out.get(kid, d["last_seq"]), d["last_seq"])   # the earliest one wins
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+    return out
+
+
+def record_rotation(anchors_path: Path, old_key_id: str, last_seq: int, new: Signer, at: str,
+                    label: str = "this PC") -> None:
+    """Trust the new key and retire the old one after last_seq, in one write."""
+    p = keys_path(anchors_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lines = []
+    if new.key_id not in trusted_keys(anchors_path):
+        lines.append(dict(key_id=new.key_id, public_key=new.public.hex(), algorithm="ed25519",
+                          created_at=at, label=label))
+    lines.append(dict(event="retire", key_id=old_key_id, last_seq=int(last_seq), retired_at=at,
+                      replaced_by=new.key_id))
+    with p.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write("".join(json.dumps(d, sort_keys=True, separators=(",", ":")) + "\n" for d in lines))
+
+
 # --- checking the signatures in a ledger ---------------------------------------------------------
 
 class SignatureCheck(NamedTuple):
@@ -285,8 +316,9 @@ def _has_table(conn: sqlite3.Connection) -> bool:
 
 
 def verify_signatures(conn: sqlite3.Connection, keys: dict[str, bytes], cache_path: Path | None = None,
-                      max_failures: int = 20) -> SignatureCheck:
-    """From the first signed entry on, every entry must carry a valid signature by a trusted key.
+                      max_failures: int = 20, retired: dict[str, int] | None = None) -> SignatureCheck:
+    """From the first signed entry on, every entry must carry a valid signature by a trusted key,
+    and a retired key (see retired_keys) only up to the last seq it was allowed to sign.
 
     `cache_path` remembers how far a full check got (a digest of every row up to there), so later
     checks only verify new signatures. Any change to an earlier row changes the digest and forces
@@ -303,7 +335,8 @@ def verify_signatures(conn: sqlite3.Connection, keys: dict[str, bytes], cache_pa
             cache = json.loads(Path(cache_path).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             cache = {}
-    if cache.get("keys") != sorted(keys) or cache.get("first") != first:
+    retired = dict(retired or {})
+    if cache.get("keys") != sorted(keys) or cache.get("first") != first or cache.get("retired", {}) != retired:
         cache = {}
     cached_seq, cached_digest = int(cache.get("seq", 0)), cache.get("digest", "")
     running = hashlib.sha256()
@@ -324,6 +357,8 @@ def verify_signatures(conn: sqlite3.Connection, keys: dict[str, bytes], cache_pa
                 continue
             if kid not in keys:
                 failures.append(f"seq {seq}: signed by key {kid}, which isn't in the anchors repo")
+            elif kid in retired and seq > retired[kid]:
+                failures.append(f"seq {seq}: signed by key {kid}, which was retired after seq {retired[kid]}")
             else:
                 checked += 1
                 try:
@@ -337,16 +372,17 @@ def verify_signatures(conn: sqlite3.Connection, keys: dict[str, bytes], cache_pa
             break
     if cached_seq and trusted_to != cached_seq:
         # the cached range changed: start again without the cache
-        return verify_signatures(conn, keys, None, max_failures)
+        return verify_signatures(conn, keys, None, max_failures, retired)
     ok = not failures
     if ok and cache_path is not None and last_seq:
         try:
             Path(cache_path).write_text(json.dumps(dict(seq=last_seq, digest=running.hexdigest(), first=first,
-                                                        keys=sorted(keys))), encoding="utf-8")
+                                                        keys=sorted(keys), retired=retired)), encoding="utf-8")
         except OSError:
             pass
     if ok:
-        msg = (f"{signed} entries signed since seq {first} by key {', '.join(sorted(used))}"
+        msg = (f"{signed} entries signed since seq {first} by key{'s' if len(used) > 1 else ''} "
+               f"{', '.join(sorted(used))}"
                + (f" ({checked} checked now, the rest earlier)" if checked < signed else ""))
     else:
         msg = f"{len([f for f in failures if f.startswith('seq')])} problem(s) from seq {first} on"

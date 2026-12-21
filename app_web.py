@@ -339,17 +339,25 @@ class Api:
 
     @staticmethod
     def _signing_words(cfg):
-        from agent_ledger.signing import read_key_info, trusted_keys
+        from agent_ledger.signing import read_key_info, retired_keys, trusted_keys
         if not cfg.signing_enabled:
             return dict(on=False, can=False, text="Signing is turned off in config.toml ([signing]).")
         info = read_key_info(cfg.signing_key_path) if cfg.signing_key_path else None
         if not info:
             return dict(on=False, can=True, text="Off. Turn it on to sign every new entry with a key kept on this PC.")
-        trusted = info["key_id"] in trusted_keys(cfg.anchors_path)
-        return dict(on=True, can=not trusted, key_id=info["key_id"],
+        retired = retired_keys(cfg.anchors_path)
+        trusted = info["key_id"] in trusted_keys(cfg.anchors_path) and info["key_id"] not in retired
+        replaced = len(retired)
+        return dict(on=True, can=not trusted, rotate=trusted, key_id=info["key_id"],
                     text=f"On: key {info['key_id']}, made {vm.friendly_when(info['created_at'])}"
                          + (", locked to your Windows account." if info["protected"] == "dpapi-user" else ".")
+                         + (f" It replaced {vm.plural(replaced, 'earlier key')}." if replaced and trusted else "")
                          + ("" if trusted else " Its public key isn't in the anchors repo yet."))
+
+    @exposed
+    def rotate_signing_key(self):
+        r = service.rotate_signing_key()
+        return dict(key_id=r["key_id"], old_key_id=r["old_key_id"], last_seq=r["last_seq"])
 
     @exposed
     def enable_signing(self):

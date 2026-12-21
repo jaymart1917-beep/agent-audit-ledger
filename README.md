@@ -160,6 +160,13 @@ Signatures go in their own append-only `signatures` table, written in the same t
 
 If the key can't be read, the hook still writes the entry, unsigned, rather than lose it, and Home turns red until you look.
 
+**Replacing the key.** Use **Replace the key** in Settings, or `python -m agent_ledger keygen --rotate`, if the key may have leaked, or just to start fresh now and then. It:
+
+- makes a new key and overwrites the old one, so the old secret is gone from this PC;
+- adds the new public key to `signing-keys.jsonl`, plus a line retiring the old key after the newest entry (`{"event":"retire","key_id":…,"last_seq":N,"replaced_by":…}`).
+
+The old key's signatures up to that entry stay valid. If anything signs a later entry with the old key, which can only happen if something kept a copy, the check fails with "signed by key …, which was retired after seq N". The switch happens while holding the ledger's write lock, so a hook that fires mid-switch waits and then signs with the new key. Programs that already loaded the old key, like the desktop app, notice the file changed and reload it. Back up now commits and pushes the change with the anchors.
+
 ## Capturing Claude Code sessions
 
 `ledger_hook.py` reads the hook's JSON from stdin and appends one entry. It never prints anything, always exits 0, and logs any failure to `errors.log`. Claude Code is never blocked by it.
@@ -322,7 +329,7 @@ The sign-off is appended as its own ledger entry, so it is chained like everythi
 | `verify [--anchors] [--signatures]` | Walk the chain. Report the first broken seq, gaps and head. With `--anchors`, also check anchors, timestamps and signatures. Exit 1 on any problem |
 | `anchor [--commit]` | Append the head to the anchors file, and optionally commit it |
 | `timestamp [--url] [--again]` | Get an RFC 3161 trusted timestamp for the newest anchor |
-| `keygen` | Create this PC's Ed25519 signing key and trust its public key in the anchors repo. New entries are signed |
+| `keygen [--rotate]` | Create this PC's Ed25519 signing key and trust its public key in the anchors repo. New entries are signed. `--rotate` replaces the key and retires the old one after the newest entry |
 | `record` | Append one entry by hand (`--payload` or `--payload-file`) |
 | `tail [-n] [--session] [--json]` | Show the newest entries |
 | `sessions` | List sessions |
@@ -335,7 +342,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 
 ## Tests
 
-291 tests, run with `pytest`. GitHub Actions runs them on Windows with Python 3.11 and 3.14 on every push ([.github/workflows/tests.yml](.github/workflows/tests.yml)). They cover:
+299 tests, run with `pytest`. GitHub Actions runs them on Windows with Python 3.11 and 3.14 on every push ([.github/workflows/tests.yml](.github/workflows/tests.yml)). They cover:
 
 - A clean chain verifies, and the hash formula matches this README.
 - Editing a payload directly in SQLite (triggers dropped first) fails at exactly that seq. So do edits to the payload hash or the actor.
@@ -347,7 +354,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 - The desktop app's logic: status, push status and pushing against a local bare repo, sessions, report and sign-off. A smoke test opens the classic window and checks it loads.
 - The new app's plain-English layer: every status-card state and its priority, session badges, friendly names and times, push-failure explanations, the Recording card, the session timeline (pairing, flags, redaction), the change check behind auto-refresh, Back up now (each step, leftover commits, no GitHub remote, GitHub ahead, a failed push, refusing a public folder), the report preview (the Markdown subset, escaping of anything that looks like HTML, stale reports), and the Python API called with no window, including friendly errors and that reports can only be opened, previewed or saved as PDF from `reports/`.
 - Trusted timestamps: real tokens from DigiCert, Sectigo, FreeTSA and SSL.com (RSA, P-256 and P-384) check out; an edited date, signature or hash fails; the request encoding; a replayed reply with the wrong nonce; failing over to the next authority; Back up now committing the token, and still backing up when no authority answers. No test reaches the network: a guard in `conftest.py` blocks any host but localhost.
-- Signed entries: RFC 8032 vectors; tampered, malleable and wrong-key signatures rejected; the key file encrypted with DPAPI and refused when damaged; the signatures table's triggers; unsigned, unknown-key and edited entries caught; the check cache skipping checked rows but not changes to them; a hook entry signed end to end; Back up now committing the public key. Tests never touch the real key: `conftest.py` points every test at a temporary one.
+- Signed entries: RFC 8032 vectors; tampered, malleable and wrong-key signatures rejected; the key file encrypted with DPAPI and refused when damaged; the signatures table's triggers; unsigned, unknown-key and edited entries caught; the check cache skipping checked rows but not changes to them; replacing the key (old signatures stay valid, a leaked old key signing later is caught, a running program reloads the new key, an entry written mid-switch waits and gets the new key); a hook entry signed end to end; Back up now committing the public key. Tests never touch the real key: `conftest.py` points every test at a temporary one.
 - Checking with GitHub: a push from another clone shows as behind after a fetch, and as diverged once this PC also has a new anchor.
 
 The tests never call a real model.
@@ -360,7 +367,7 @@ The tests never call a real model.
 - **Capture depends on the hooks being on.** If hooks are turned off or the settings file is edited, nothing is recorded for that time, and the ledger can't tell. A change to `.claude/settings.json` made while hooks are on does show up as a Write.
 - **Redaction is pattern matching.** It misses secrets it has no pattern for. Token patterns need a non-alphanumeric character before them, so a key glued to other text (`xxxsk-ant-...`) is missed. The SHA-256 kept for long outputs covers the redacted text, so it proves what was stored. It can't prove the raw original.
 - **Controls see only what is recorded.** C3 sees writes made through Claude Code's file tools. A file written by a shell command (`Set-Content`, `>`) is not detected. C5 does not see WebSearch or network calls made inside scripts. C4 is a list of regexes, and an alias or an encoded command gets past it.
-- **A signature says which key, not which program.** The key is encrypted for your Windows account, which keeps it off other accounts, other machines and backups. A program running as you, Claude Code included, can still decrypt it and sign entries. Signing catches entries added without the key; it can't tell the hook from another program that has it. Keys aren't rotated or revoked automatically: a new key is a new line in `signing-keys.jsonl`.
+- **A signature says which key, not which program.** The key is encrypted for your Windows account, which keeps it off other accounts, other machines and backups. A program running as you, Claude Code included, can still decrypt it and sign entries. Signing catches entries added without the key; it can't tell the hook from another program that has it. Replacing the key stops the old one from signing anything new. It can't make the old key's past signatures untrustworthy, because a leaked key can't be told apart from the real one before the switch. Nothing replaces keys on a schedule.
 - **Timestamps prove "no later than", and only if they're kept.** Someone who controls this PC and the GitHub account can delete the timestamps and get fresh ones for a rebuilt log, but those carry today's date. A reviewer has to notice that the timestamps are newer than they should be, or compare with an older copy of the anchors repo. Revocation of a TSA certificate isn't checked.
 - **Order and time.** Async hooks can append a fast tool's PostToolUse before its PreToolUse. C2 pairs by `tool_use_id`, so results are not affected, but the chain order can differ from the real order. `ts` is the time of writing, from the local clock. Trusted timestamps prove when the log reached an anchored state, not when each entry was written, and only as often as Back up now or `timestamp` runs.
 - **Claude Code hooks don't report token usage.** Token counts appear only for LLM calls made through the wrapper.

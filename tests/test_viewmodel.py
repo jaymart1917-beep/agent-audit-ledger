@@ -489,3 +489,12 @@ def test_signing_states_and_details():
 ])
 def test_tool_words(name, inp, want):
     assert vm.tool_words(name, inp) == want
+
+
+def test_signing_after_a_key_was_replaced():
+    st = status(signature_keys=["k1", "old1"], retired_keys={"old1": 4})
+    assert {r["label"]: r["value"] for r in vm.home_state(st, now=NOW)["details"]}["Signed entries"] == \
+        "since #1, by key k1 (before that, 1 replaced key); 10 signatures check out"
+    bad = vm.home_state(status(signatures_ok=False,
+                               signature_failures=["seq 9: signed by key old1, which was retired after seq 4"]), now=NOW)
+    assert bad["level"] == "red" and "signed with a key you replaced" in bad["message"]
