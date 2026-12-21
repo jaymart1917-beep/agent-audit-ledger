@@ -7,6 +7,7 @@ friendly text. No UI code here, so all of it is tested directly.
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 
 from .controls import EXCEPTION
@@ -504,7 +505,69 @@ TOOL_WORDS = {   # tool name -> (kind, title, input keys to show, in order)
     "WebSearch": ("web", "Searched the web", ("query",)),
     "Agent": ("agent", "Started a helper agent", ("description", "prompt")),
     "Task": ("agent", "Started a helper agent", ("description", "prompt")),
+    "LS": ("read", "Listed a folder", ("path",)),
+    "NotebookRead": ("read", "Read a notebook", ("notebook_path",)),
+    "BashOutput": ("read", "Checked a background command", ("bash_id",)),
+    "KillShell": ("command", "Stopped a background command", ("shell_id",)),
+    "KillBash": ("command", "Stopped a background command", ("shell_id",)),
+    "TaskStop": ("agent", "Stopped a background task", ("task_id",)),
+    "SendMessage": ("agent", "Sent a message to another session", ("to",)),
+    "ListAgents": ("agent", "Listed its other sessions", ()),
+    "TodoWrite": ("other", "Updated its task list", ()),
+    "ToolSearch": ("other", "Loaded more tools", ("query",)),
+    "Skill": ("other", "Used a skill", ("skill",)),
+    "SlashCommand": ("other", "Ran a slash command", ("command",)),
+    "EnterPlanMode": ("other", "Switched to planning", ()),
+    "ExitPlanMode": ("reply", "Shared a plan for your approval", ()),
+    "AskUserQuestion": ("reply", "Asked you a question", ("questions.0.question",)),
+    "SendUserFile": ("reply", "Sent you a file", ("files", "caption")),
+    "Monitor": ("other", "Watched for a change", ("description",)),
+    "ScheduleWakeup": ("other", "Scheduled its next check", ("reason",)),
 }
+# MCP tools are named mcp__<server>__<tool>. Some get their own words; the rest name the server.
+MCP_TOOLS = {
+    "ccd_turn__update_plan": ("other", "Updated its task list", ("intro",)),
+    "ccd_turn__wrap_up": ("reply", "Summed up its work", ("recap",)),
+    "terminal__run_in_terminal": ("command", "Ran a command in your terminal", ("command",)),
+    "terminal__read_terminal": ("read", "Read your terminal", ()),
+}
+MCP_SERVERS = {"claude-in-chrome": "Claude in Chrome", "Claude_Browser": "the built-in browser",
+               "computer-use": "computer use", "claude-artifacts": "Artifacts", "terminal": "the terminal",
+               "visualize": "visuals"}
+BROWSER_SERVERS = {"claude-in-chrome", "Claude_Browser"}
+MCP_DETAIL_KEYS = ("url", "action", "query", "command", "file_path", "path", "title", "name", "description", "text", "prompt")
+_CONNECTOR_ID = re.compile(r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.IGNORECASE)
+
+
+def mcp_server_name(server: str) -> str:
+    """A readable name for an MCP server id: claude-in-chrome -> Claude in Chrome."""
+    if server in MCP_SERVERS:
+        return MCP_SERVERS[server]
+    if server.startswith("ccd_"):
+        return "the Claude app"
+    if _CONNECTOR_ID.match(server):
+        return "a connector"                       # connectors from claude.ai are named by an id
+    name = server.removeprefix("plugin_").replace("_", " ").replace("-", " ").strip()
+    return name or "a connector"
+
+
+def _pick(inp, key: str):
+    """inp["a"], or a dotted path such as questions.0.question."""
+    v = inp
+    for part in key.split("."):
+        if isinstance(v, dict):
+            v = v.get(part)
+        elif isinstance(v, list) and part.isdigit() and int(part) < len(v):
+            v = v[int(part)]
+        else:
+            return None
+    return v
+
+
+def _input_text(v) -> str:
+    if isinstance(v, list) and all(isinstance(x, str) for x in v):
+        return ", ".join(v)
+    return text_of(v)
 
 
 def text_of(v) -> str:
@@ -526,17 +589,25 @@ def clean(v, limit: int = DETAIL_MAX) -> str:
 
 
 def tool_words(name: str, inp: dict) -> tuple[str, str, str]:
-    if name in TOOL_WORDS:
-        kind, title, keys = TOOL_WORDS[name]
-        parts = [text_of(inp.get(k)) for k in keys if inp.get(k)]
-        return kind, title, "  ".join(parts[:1] if kind != "read" else parts)
+    inp = inp if isinstance(inp, dict) else {}
     if name.startswith("mcp__"):
         bits = name.split("__")
-        server = bits[1].replace("_", " ").replace("-", " ") if len(bits) > 1 else "connector"
-        tool = bits[-1].replace("_", " ") if len(bits) > 2 else name
-        return "other", f"Used {tool} ({server})", ""
+        server, tool = (bits[1], "__".join(bits[2:])) if len(bits) > 2 else ("", bits[-1])
+        if f"{server}__{tool}" in MCP_TOOLS:
+            return _words(*MCP_TOOLS[f"{server}__{tool}"], inp)
+        action = tool.replace("_", " ").strip() or "a tool"
+        detail = next((_input_text(inp[k]) for k in MCP_DETAIL_KEYS if inp.get(k)), "")
+        kind = "web" if server in BROWSER_SERVERS or inp.get("url") else "other"
+        return kind, f"Used {mcp_server_name(server)}: {action}", detail
+    if name in TOOL_WORDS:
+        return _words(*TOOL_WORDS[name], inp)
     url = next((text_of(v) for k, v in inp.items() if k.lower().endswith("url") and v), "")
     return ("web" if url else "other"), f"Used {name or 'a tool'}", url
+
+
+def _words(kind: str, title: str, keys: tuple, inp: dict) -> tuple[str, str, str]:
+    parts = [_input_text(v) for v in (_pick(inp, k) for k in keys) if v]
+    return kind, title, "  ".join(parts if kind == "read" else parts[:1])
 
 
 def session_timeline(audit, now: datetime | None = None) -> list[dict]:

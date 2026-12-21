@@ -353,7 +353,8 @@ def test_timeline_redacts_and_words(ledger, cfg):
     items = vm.session_timeline(audit)
     assert key not in items[0]["detail"] and "please" in items[0]["detail"]
     nav = items[1]
-    assert nav["title"] == "Used navigate (claude in chrome)" and nav["outcome"]["error"] == "page refused"
+    assert nav["title"] == "Used Claude in Chrome: navigate" and nav["outcome"]["error"] == "page refused"
+    assert (nav["kind"], nav["detail"], nav["mono"]) == ("web", "https://x.test", True)
     assert items[2]["title"] == "Searched in files" and items[2]["detail"] == "TODO  src"
     assert items[2]["outcome"]["state"] == "missing"
 
@@ -465,3 +466,26 @@ def test_signing_states_and_details():
                            now=NOW)
     assert "don't check out" in forged["message"]
     assert {r["label"]: r["value"] for r in forged["details"]}["Signature problem"].startswith("seq 9")
+
+
+@pytest.mark.parametrize("name,inp,want", [
+    ("mcp__ccd_turn__update_plan", {"intro": "Fixing names", "items": []}, ("other", "Updated its task list", "Fixing names")),
+    ("mcp__ccd_turn__wrap_up", {"recap": "Done."}, ("reply", "Summed up its work", "Done.")),
+    ("mcp__terminal__run_in_terminal", {"command": "git status"}, ("command", "Ran a command in your terminal", "git status")),
+    ("mcp__Claude_Browser__computer", {"action": "screenshot"}, ("web", "Used the built-in browser: computer", "screenshot")),
+    ("mcp__1a59c906-04da-521d-bda7-7f71b9f9e01c__batch", {}, ("other", "Used a connector: batch", "")),
+    ("mcp__plugin_claude-platform_docs__search_docs", {"query": "caching"},
+     ("other", "Used claude platform docs: search docs", "caching")),
+    ("mcp__ccd_session__start_session", {"title": "Fix CI"}, ("other", "Used the Claude app: start session", "Fix CI")),
+    ("mcp__odd", {}, ("other", "Used a connector: odd", "")),
+    ("SendUserFile", {"files": ["a.png", "b.png"]}, ("reply", "Sent you a file", "a.png, b.png")),
+    ("AskUserQuestion", {"questions": [{"question": "Which first?"}]}, ("reply", "Asked you a question", "Which first?")),
+    ("AskUserQuestion", {"questions": []}, ("reply", "Asked you a question", "")),
+    ("ToolSearch", {"query": "select:Read"}, ("other", "Loaded more tools", "select:Read")),
+    ("Skill", {"skill": "code-review"}, ("other", "Used a skill", "code-review")),
+    ("TaskStop", {"task_id": "b1"}, ("agent", "Stopped a background task", "b1")),
+    ("Grep", "not a dict", ("read", "Searched in files", "")),
+    ("SomethingNew", {"endpoint_url": "https://x.test"}, ("web", "Used SomethingNew", "https://x.test")),
+])
+def test_tool_words(name, inp, want):
+    assert vm.tool_words(name, inp) == want
