@@ -152,9 +152,13 @@ function updateChrome(home) {
 
 /* --- navigation ------------------------------------------------------------------------- */
 async function go(page, params = {}) {
+  const from = state.page;
   state.page = page;
   if (params.id) state.sessionId = params.id;
-  if (params.filter) state.filter = params.filter;
+  if (page === "sessions" && from !== "session" && from !== "sessions") {   // kept for a session and back, or a retry
+    state.filter = params.filter || "all";
+    state.query = "";
+  } else if (params.filter) state.filter = params.filter;
   if (params.report) state.report = params.report;
   const navPage = page === "session" ? "sessions"
     : page === "report" ? (state.reportBack?.page === "session" ? "sessions" : "reports") : page;
@@ -343,11 +347,14 @@ async function refreshHomeQuietly() {
 /* --- Sessions --------------------------------------------------------------------------- */
 const FILTERS = [["all", "All"], ["review", "Needs review"], ["exceptions", "Has exceptions"], ["signed", "Signed off"]];
 
-function sessionsGrid() {
+function sessionSearched(c) {
   const q = state.query.trim().toLowerCase();
+  return !q || `${c.name} ${c.when} ${c.id} ${c.badge.label}`.toLowerCase().includes(q);
+}
+
+function sessionsGrid() {
   const list = (state.sessions || []).filter(c =>
-    (state.filter === "all" || c.badge.kind === state.filter) &&
-    (!q || `${c.name} ${c.when} ${c.id} ${c.badge.label}`.toLowerCase().includes(q)));
+    (state.filter === "all" || c.badge.kind === state.filter) && sessionSearched(c));
   if (!list.length) {
     return `<div class="card empty rise">${icon("search")}<h3>Nothing here</h3>
       <p>${state.sessions && state.sessions.length ? "No sessions match. Try another filter." : "No sessions have been recorded yet."}</p></div>`;
@@ -356,7 +363,8 @@ function sessionsGrid() {
 }
 
 function chips() {
-  const count = k => k === "all" ? (state.sessions || []).length : (state.sessions || []).filter(c => c.badge.kind === k).length;
+  const found = (state.sessions || []).filter(sessionSearched);
+  const count = k => k === "all" ? found.length : found.filter(c => c.badge.kind === k).length;
   return FILTERS.map(([k, label]) => `<button class="chip" data-action="filter" data-filter="${k}" aria-pressed="${state.filter === k}">
     ${label}${state.sessions ? ` <span class="faint">${count(k)}</span>` : ""}</button>`).join("");
 }
@@ -371,7 +379,12 @@ async function renderSessions(el, token) {
   let t;
   $("#search").addEventListener("input", e => {
     clearTimeout(t);
-    t = setTimeout(() => { state.query = e.target.value; $("#sessions-list").innerHTML = sessionsGrid(); stagger($("#sessions-list")); }, 120);
+    t = setTimeout(() => {
+      state.query = e.target.value;
+      $("#sessions-list").innerHTML = sessionsGrid();
+      if (state.sessions) $("#chips").innerHTML = chips();
+      stagger($("#sessions-list"));
+    }, 120);
   });
   try {
     const list = await call("sessions");
@@ -421,16 +434,21 @@ const TL_ICON = { prompt: "pen", command: "terminal", file: "file", read: "searc
                   model: "sparkle", session: "clock", reply: "book", review: "shield", other: "bolt" };
 const isProblem = i => i.flags.length || (i.outcome && i.outcome.state !== "ok");
 
-function tlMatches(i) {
-  const f = state.tl.filter;
-  if (f === "problems" ? !isProblem(i) : f !== "all" && i.kind !== f) return false;
+const tlInKind = (i, k) => k === "all" || (k === "problems" ? isProblem(i) : i.kind === k);
+
+function tlSearched(i) {
   const q = state.tl.query.trim().toLowerCase();
   return !q || `${i.title} ${i.detail} ${i.flags.join(" ")} ${(i.outcome || {}).error || ""}`.toLowerCase().includes(q);
 }
 
+const tlMatches = i => tlInKind(i, state.tl.filter) && tlSearched(i);
+
 function tlChips(items) {
-  const n = k => k === "all" ? items.length : items.filter(i => k === "problems" ? isProblem(i) : i.kind === k).length;
-  return TL_FILTERS.filter(([k]) => k === "all" || n(k)).map(([k, label]) =>
+  // Which chips show depends on the whole session (so they don't jump while you type);
+  // the counts follow the search.
+  const found = items.filter(tlSearched);
+  const n = k => found.filter(i => tlInKind(i, k)).length;
+  return TL_FILTERS.filter(([k]) => k === "all" || k === state.tl.filter || items.some(i => tlInKind(i, k))).map(([k, label]) =>
     `<button class="chip" data-action="tl-filter" data-filter="${k}" aria-pressed="${state.tl.filter === k}">${label} <span class="faint">${n(k)}</span></button>`).join("");
 }
 
