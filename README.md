@@ -1,5 +1,7 @@
 # agent-audit-ledger
 
+[![tests](https://github.com/jaymart1917-beep/agent-audit-ledger/actions/workflows/tests.yml/badge.svg)](https://github.com/jaymart1917-beep/agent-audit-ledger/actions/workflows/tests.yml)
+
 A tamper-evident, append-only audit ledger for AI agents.
 
 It records what an agent did: prompts, tool calls, inputs and outputs, file writes, shell commands, network requests and LLM calls. Every entry is chained to the one before it with SHA-256, so an edit after the fact shows up. The log is then tested against controls you define, and the result is an audit report a human reviewer can sign off on.
@@ -301,7 +303,7 @@ The sign-off is appended as its own ledger entry, so it is chained like everythi
 
 ## Sample report
 
-[examples/sample_report.md](examples/sample_report.md) comes from [examples/make_synthetic.py](examples/make_synthetic.py). Nothing in it is from a real session. Its controls matrix:
+[examples/sample_report.md](examples/sample_report.md) comes from [examples/make_synthetic.py](examples/make_synthetic.py). Nothing in it is from a real session. [examples/make_sample_report.py](examples/make_sample_report.py) rebuilds it in a temporary folder: the synthetic ledger signed with a throwaway key, an anchor, a real DigiCert timestamp of that anchor, the report, a synthetic reviewer's sign-off, then the report again. `--no-timestamp` and `--no-narrative` skip the network and LM Studio steps. Its controls matrix:
 
 | Control | Population tested | Result | Exception seqs |
 |---|---|---|---|
@@ -333,7 +335,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 
 ## Tests
 
-274 tests, run with `pytest`. They cover:
+274 tests, run with `pytest`. GitHub Actions runs them on Windows with Python 3.11 and 3.14 on every push ([.github/workflows/tests.yml](.github/workflows/tests.yml)). They cover:
 
 - A clean chain verifies, and the hash formula matches this README.
 - Editing a payload directly in SQLite (triggers dropped first) fails at exactly that seq. So do edits to the payload hash or the actor.

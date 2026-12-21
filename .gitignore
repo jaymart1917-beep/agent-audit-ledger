@@ -5,6 +5,7 @@ ledger.db-shm
 *.db
 *.db-wal
 *.db-shm
+*.sigcheck
 errors.log
 
 # Local config and scratch

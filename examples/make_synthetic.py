@@ -111,10 +111,12 @@ def wrapper_session(led: Ledger) -> None:
     led.append(sid, agent, "session_end", "system", {"status": "ok", "duration_ms": 9100})
 
 
-def build(db: Path) -> list[str]:
+def build(db: Path, signer=None) -> list[str]:
+    """Write the synthetic sessions. With a signer (agent_ledger.signing.Signer), every entry is signed."""
     db = Path(db)
     db.parent.mkdir(parents=True, exist_ok=True)
-    with Ledger(db, _cfg(db)) as led, Ledger(db, _cfg(db, redact_emails=False)) as raw:
+    with Ledger(db, _cfg(db), signer=signer) as led, \
+            Ledger(db, _cfg(db, redact_emails=False), signer=signer) as raw:
         clean_session(led)
         exceptions_session(led, raw)
         wrapper_session(led)
