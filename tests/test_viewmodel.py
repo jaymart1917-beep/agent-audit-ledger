@@ -271,17 +271,20 @@ def test_push_problem(output, kind, terminal):
 def health(**kw):
     base = dict(last=[dict(agent="claude-code", ts="2026-12-19T17:00:00Z", session="cc-1"),
                       dict(agent="claim-verifier", ts="2026-12-18T09:00:00Z", session="cv-1")],
-                errors=[], days=7, hooks=["this project"], errors_log="errors.log")
+                errors=[], days=7, hooks=["your user settings"], projects=["alpha", "beta"], errors_log="errors.log")
     base.update(kw)
     return base
 
 
 def test_recording_card_states():
     ok = vm.recording_card(health(), now=NOW)
-    assert (ok["level"], ok["title"], ok["action"]) == ("ok", "Recording is on", None)
+    assert (ok["level"], ok["title"], ok["action"]) == ("ok", "Recording is on for all your projects", None)
+    assert ok["message"].endswith("Recorded so far: alpha, beta.") and ok["everywhere"]
+    one = vm.recording_card(health(hooks=["this project"]), now=NOW)          # never claims more than it records
+    assert (one["level"], one["title"], one["everywhere"]) == ("warn", "Only one project is being recorded", False)
     rows = {r["label"]: r["value"] for r in ok["rows"]}
     assert rows["Claude Code"].startswith("Last recorded Today, ") and rows["Claim Verifier"].startswith("Last recorded Yesterday")
-    assert rows["Problems, last 7 days"] == "None" and rows["Hooks set up in"] == "This project"
+    assert rows["Problems, last 7 days"] == "None" and rows["Hooks set up in"] == "Your user settings"
 
     errs = [dict(ts="2026-12-19T12:00:00Z", stage="hook", kind="ValueError"),
             dict(ts="2026-12-19T13:00:00Z", stage="auto_anchor_commit", kind="CalledProcessError")]

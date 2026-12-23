@@ -135,13 +135,20 @@ def test_home_to_do_list():
     calm = advisor.home_advice(state(), dict(review=0, exceptions=0), reviewer={"name": "Dana"})
     assert calm["mood"] == "green" and calm["todos"] == [] and calm["headline"].startswith("All good.")
     busy = advisor.home_advice(state("push_ahead", "amber", "backup"), dict(review=1, exceptions=2),
-                               recording=dict(level="warn", action=dict(label="Open the problems file")))
+                               recording=dict(level="warn", errors=2, action=dict(label="Open the problems file")))
     assert [t["id"] for t in busy["todos"]] == ["push_ahead", "review", "recording", "reviewer"]
     assert busy["todos"][0]["action"] == dict(kind="fix", id="backup", label="Back up now")
     assert busy["todos"][1]["title"] == "Look over 3 sessions your agents ran" and "2 of them have" in busy["todos"][1]["why"]
     assert busy["mood"] == "amber" and busy["headline"] == "3 things for you to do. Start at the top."
     setup_only = advisor.home_advice(state(), dict(review=0, exceptions=0))
     assert setup_only["mood"] == "green" and [t["id"] for t in setup_only["todos"]] == ["reviewer"]
+
+
+def test_home_offers_to_record_every_project():
+    a = advisor.home_advice(state(), dict(review=0, exceptions=0), reviewer={"name": "Dana"},
+                            recording=dict(level="warn", title="Only one project is being recorded", errors=0, everywhere=False))
+    assert a["mood"] == "amber" and [t["id"] for t in a["todos"]] == ["record-all"]
+    assert a["todos"][0]["action"] == dict(kind="fix", id="record-all", label="Record all projects")
 
 
 def test_a_broken_record_comes_first_and_alone():

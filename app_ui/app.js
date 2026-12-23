@@ -167,7 +167,7 @@ function sessionCard(c) {
   const look = agentLook(c.name);
   return `<button class="card session-card rise" data-action="open-session" data-id="${esc(c.id)}">
     <div class="sc-top"><div class="agent-icon ${look.cls}">${icon(look.ic)}</div>
-      <div class="grow"><div class="sc-name">${esc(c.name)}</div><div class="sc-when">${esc(c.when)}</div></div></div>
+      <div class="grow"><div class="sc-name">${esc(c.name)}</div><div class="sc-when">${c.project ? `${esc(c.project)} · ` : ""}${esc(c.when)}</div></div></div>
     <div class="sc-meta"><span>${icon("bolt", "sm")}${esc(plural(c.actions, "action"))}</span>
       ${c.duration ? `<span>${icon("clock", "sm")}${esc(c.duration)}</span>` : ""}</div>
     <div class="sc-foot">${badge(c.badge)}${c.badge.kind === "signed" || c.badge.sub.startsWith("New activity")
@@ -236,7 +236,7 @@ const stale = token => token !== state.nav;
 
 /* --- Home ---------------------------------------------------------------------------------- */
 const FIX_ICON = { verify: "refresh", push: "cloud", anchor: "anchor", backup: "cloud", protect: "lock", settings: "sliders",
-  signing: "pen" };
+  signing: "pen", "record-all": "check" };
 
 const TODO_ICON = { red: "octagon", amber: "alert", blue: "stack", setup: "sparkle" };
 
@@ -273,7 +273,7 @@ function auditorCard(d, justVerified = false) {
 function recordingCard(r) {
   if (!r) return "";
   if (r.level === "ok") {
-    return `<div class="rec-line rise">${icon("check", "sm")}<span><strong>Recording is on.</strong> Everything your agents do is being written down.</span></div>`;
+    return `<div class="rec-line rise">${icon("check", "sm")}<span><strong>${esc(r.title)}.</strong> ${esc(r.message)}</span></div>`;
   }
   const ic = { ok: "check", warn: "alert", info: "info" }[r.level] || "info";
   const act = r.action ? `<button class="btn" data-action="open-errors">${icon("file")}${esc(r.action.label)}</button>` : "";
@@ -376,6 +376,9 @@ async function fix(kind, btn) {
       toast("success", r.created ? "Signing is on" : "Signing key added",
         `New entries are signed with key ${r.key_id}. Back up now copies its public key to GitHub with your anchors.`);
       if (state.page === "settings") go("settings");
+    } else if (kind === "record-all") {
+      await withBusy(() => call("record_all_projects"), btn);
+      toast("success", "All your projects are recorded", "Start a new session in each project that's already open, so it picks this up.");
     } else if (kind === "anchor") {
       const r = await withBusy(() => call("anchor"), btn);
       toast("success", r.written ? "Anchor saved" : "Already anchored",
@@ -410,7 +413,7 @@ const inFilter = (c, f) => f === "all" || (f === "needs" ? c.badge.kind !== "sig
 
 function sessionSearched(c) {
   const q = state.query.trim().toLowerCase();
-  return !q || `${c.name} ${c.when} ${c.id} ${c.badge.label}`.toLowerCase().includes(q);
+  return !q || `${c.name} ${c.project} ${c.when} ${c.id} ${c.badge.label}`.toLowerCase().includes(q);
 }
 
 function sessionsGrid() {
@@ -613,7 +616,7 @@ function sessionBody(d) {
     <div class="session-head rise">
       <div class="agent-icon ${look.cls}">${icon(look.ic, "lg")}</div>
       <div class="grow"><h1 class="page-title">${esc(d.name)} ${badge(d.badge)}</h1>
-        <div class="muted">${esc(d.when)}${d.duration ? ` · ${esc(d.duration)}` : ""}</div></div>
+        <div class="muted">${d.project ? `${esc(d.project)} · ` : ""}${esc(d.when)}${d.duration ? ` · ${esc(d.duration)}` : ""}</div></div>
     </div>
     ${adviceCard(d)}
     ${history}

@@ -386,6 +386,11 @@ class Api:
         return dict(key_id=r["key_id"], old_key_id=r["old_key_id"], last_seq=r["last_seq"])
 
     @exposed
+    def record_all_projects(self):
+        from agent_ledger import hooksetup
+        return hooksetup.install()
+
+    @exposed
     def enable_signing(self):
         r = service.enable_signing()
         return dict(key_id=r["key_id"], created=r["created"])

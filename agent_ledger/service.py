@@ -553,29 +553,42 @@ def restore_protection(db: Path | str | None = None, cfg: Config | None = None) 
 
 # --- recording health: is the hook actually writing? --------------------------------
 
-HOOK_MARKERS = ("ledger_hook", "agent_ledger.hooks")
+ALL_PROJECTS = "your user settings"      # hooks there run in every project
 NOT_ACTIVITY = ("signoff", "correction_note")
 
 
 def hook_settings_files() -> list[tuple[str, Path]]:
-    home = Path.home() / ".claude"
+    from .hooksetup import user_settings_path
     return [("this project", ROOT / ".claude" / "settings.json"),
             ("this project", ROOT / ".claude" / "settings.local.json"),
-            ("your user settings", home / "settings.json"),
-            ("your user settings", home / "settings.local.json")]
+            (ALL_PROJECTS, user_settings_path())]
 
 
 def hooks_found(files: list[tuple[str, Path]] | None = None) -> list[str]:
     """Which Claude Code settings files register the ledger hook (by label, no duplicates)."""
+    from .hooksetup import registered
     found: list[str] = []
     for label, path in files if files is not None else hook_settings_files():
-        try:
-            text = Path(path).read_text(encoding="utf-8")
-        except OSError:
-            continue
-        if any(m in text for m in HOOK_MARKERS) and label not in found:
+        if registered(path) and label not in found:
             found.append(label)
     return found
+
+
+def recorded_projects(conn) -> list[str]:
+    """Folder names Claude Code sessions were recorded in, most recent first."""
+    names: list[str] = []
+    for (cwd,) in conn.execute("SELECT json_extract(payload_json, '$.cwd') FROM entries "
+                               "WHERE event_type = 'SessionStart' ORDER BY seq DESC"):
+        name = project_name(cwd)
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def project_name(cwd: str | None) -> str:
+    """The last folder of a path, whichever way its slashes lean."""
+    from pathlib import PureWindowsPath
+    return (PureWindowsPath(cwd).name or str(cwd)) if cwd else ""
 
 
 def recent_errors(path: Path, since: datetime, max_bytes: int = 512_000) -> list[dict]:
@@ -617,8 +630,9 @@ def recording_health(db: Path | str | None = None, cfg: Config | None = None, da
              "(SELECT agent, MAX(seq) AS m FROM entries WHERE event_type NOT IN (?, ?) GROUP BY agent) x "
              "ON e.seq = x.m ORDER BY e.seq DESC")
         last = [dict(agent=a, ts=ts, session=sid) for a, ts, sid in led.conn.execute(q, NOT_ACTIVITY)]
+        projects = recorded_projects(led.conn)
     return dict(last=last, errors=recent_errors(cfg.errors_log, now - timedelta(days=days)), days=days,
-                hooks=hooks_found(settings_files), errors_log=str(cfg.errors_log))
+                hooks=hooks_found(settings_files), projects=projects, errors_log=str(cfg.errors_log))
 
 
 # --- auto-refresh: has anything changed? ---------------------------------------------

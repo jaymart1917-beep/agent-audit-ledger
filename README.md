@@ -28,7 +28,7 @@ That is assurance over AI agents, in the same shape as an audit trail plus contr
 
 ```
  Claude Code session                    Your Python agent
- (hooks in .claude/settings.json)       (with ledger.session(...))
+ (hooks in ~/.claude/settings.json)     (with ledger.session(...))
         |  hook JSON on stdin                  |  record(), traced_chat()
         v                                      v
    ledger_hook.py ----->  redact -> truncate -> canonical JSON -> SHA-256
@@ -171,7 +171,17 @@ The old key's signatures up to that entry stay valid. If anything signs a later 
 
 `ledger_hook.py` reads the hook's JSON from stdin and appends one entry. It never prints anything, always exits 0, and logs any failure to `errors.log`. Claude Code is never blocked by it.
 
-This repo's [.claude/settings.json](.claude/settings.json) registers it for its own sessions, so work on this project is audited too. To capture another project, copy that file into the project's `.claude/` folder and replace `${CLAUDE_PROJECT_DIR}` with absolute paths to this repo:
+Turn it on for every Claude Code project on your Windows account:
+
+```powershell
+.\.venv\Scripts\python.exe -m agent_ledger hooks install
+```
+
+That adds the hook to your user settings (`~/.claude/settings.json`), which Claude Code reads in every project, so projects you make later are recorded too. Your other settings and hooks are kept, and the original file is saved next to it as `settings.json.before-ledger`. `hooks remove` takes it out again, and `hooks status` says what's recorded now. Restart sessions that are already open. The app's Home offers the same thing as **Record all projects** when only this project is recorded.
+
+Before you turn it on: your prompts, commands and file edits from every project are then kept in `ledger.db` on this PC, after redaction. Nothing from before that moment can be added.
+
+To record just one project, put the hook in that project's `.claude/settings.json` instead, once per event in the table below. Don't do both, or its events are recorded twice.
 
 ```json
 {
@@ -183,7 +193,7 @@ This repo's [.claude/settings.json](.claude/settings.json) registers it for its 
 }
 ```
 
-Use the full path to the venv's Python. The `python` on your PATH may be a different interpreter. Entries from every project go to the one central `ledger.db` here (override with `AGENT_LEDGER_DB`).
+Use the full path to the venv's Python. The `python` on your PATH may be a different interpreter. Entries from every project go to the one central `ledger.db` here (override with `AGENT_LEDGER_DB`). Claude Code sessions that run in the cloud or on another machine aren't recorded.
 
 | Event | Recorded as actor | Mode |
 |---|---|---|
@@ -276,7 +286,7 @@ The session timeline lists every event in order: your requests, commands, files 
 
 The app refreshes itself. Every 4 seconds it reads a small fingerprint of the log head, the anchors file and errors.log (a few milliseconds, read-only). When that changes, Home, the sidebar count and the Sessions list update in place. On a session page it shows a "New activity in this session" button instead, so the page doesn't jump while you read. It skips checks while the window is hidden or a dialog is open.
 
-The Recording card shows whether the hook is actually writing: the newest entry from each agent, recording errors from `errors.log` in the last 7 days (stage and error type only), and whether the hook is in this project's or your user Claude Code settings. It warns when the hook isn't set up, when recording hit errors, or when nothing has come from Claude Code for 3 days.
+The Recording card shows whether the hook is actually writing: the newest entry from each agent, recording errors from `errors.log` in the last 7 days (stage and error type only), and whether every project is recorded or only this one. When all is well it's one line that names the projects recorded so far. It warns when the hook isn't set up, when only one project is recorded, when recording hit errors, or when nothing has come from Claude Code for 3 days.
 
 ![A session with exceptions](docs/app-session.png)
 
@@ -381,6 +391,7 @@ Reports show **Independent review: Yes / No / Unknown** for each sign-off. Unkno
 | `audit [--session \| --since] [--json] [--strict]` | Test sessions against the controls |
 | `report --session \| --since [--narrative]` | Write a Markdown report to `reports/` |
 | `signoff --session --conclusion [--reviewer]` | Record a reviewer's sign-off in the ledger, signed with your reviewer key if you have one |
+| `hooks install` / `hooks remove` / `hooks status` | Record every Claude Code project on this account, stop, or say what's recorded |
 | `reviewer add --name` / `reviewer list` | Make this Windows account a reviewer with its own key, or list reviewers |
 | `export --session \| --since` | Write CSV and JSONL to `exports/` |
 
@@ -388,7 +399,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 
 ## Tests
 
-329 tests, run with `pytest`. GitHub Actions runs them on Windows with Python 3.11 and 3.14 on every push ([.github/workflows/tests.yml](.github/workflows/tests.yml)). They cover:
+334 tests, run with `pytest`. GitHub Actions runs them on Windows with Python 3.11 and 3.14 on every push ([.github/workflows/tests.yml](.github/workflows/tests.yml)). They cover:
 
 - A clean chain verifies, and the hash formula matches this README.
 - Editing a payload directly in SQLite (triggers dropped first) fails at exactly that seq. So do edits to the payload hash or the actor.
@@ -400,6 +411,7 @@ Settings live in [config.toml](config.toml), with personal overrides in `config.
 - The desktop app's logic: status, push status and pushing against a local bare repo, sessions, report and sign-off. A smoke test opens the classic window and checks it loads.
 - The new app's plain-English layer: every status-card state and its priority, session badges, friendly names and times, push-failure explanations, the Recording card, the session timeline (pairing, flags, redaction), the change check behind auto-refresh, Back up now (each step, leftover commits, no GitHub remote, GitHub ahead, a failed push, refusing a public folder), the report preview (the Markdown subset, escaping of anything that looks like HTML, stale reports), and the Python API called with no window, including friendly errors and that reports can only be opened, previewed or saved as PDF from `reports/`.
 - Trusted timestamps: real tokens from DigiCert, Sectigo, FreeTSA and SSL.com (RSA, P-256 and P-384) check out; an edited date, signature or hash fails; the request encoding; a replayed reply with the wrong nonce; failing over to the next authority; Back up now committing the token, and still backing up when no authority answers. No test reaches the network: a guard in `conftest.py` blocks any host but localhost.
+- Recording every project: other settings and hooks kept, no doubles on a second install, removal restores the file, broken or switched-off settings left alone, and the installed command run from another folder.
 - The auditor: each kind of finding (autostart folders, paste sites, downloads, generated-folder cleanup, force pushes, secrets, a changed record), the verdicts and suggested conclusions, the Home to-do order, words for every Home state, and a note even for text it doesn't recognise.
 - Reviewers: the hook records who ran a session, only on session start; reviewer keys listed once and names kept apart; signed sign-offs naming the reviewer from the key; independent review refusing your own session and flagging an earlier self-review; tampered, unlisted, renamed and missing reviewer signatures caught; the review_signatures table's triggers; the report's reviewer rows; Back up now committing the reviewer list.
 - Signed entries: RFC 8032 vectors; tampered, malleable and wrong-key signatures rejected; the key file encrypted with DPAPI and refused when damaged; the signatures table's triggers; unsigned, unknown-key and edited entries caught; the check cache skipping checked rows but not changes to them; replacing the key (old signatures stay valid, a leaked old key signing later is caught, a running program reloads the new key, an entry written mid-switch waits and gets the new key); a hook entry signed end to end; Back up now committing the public key. Tests never touch the real key: `conftest.py` points every test at a temporary one.
@@ -444,6 +456,7 @@ agent_ledger/
   anchor.py      write anchors, commit them in their own repo
   timestamp.py   RFC 3161 timestamps: request, DER parsing, signature and chain checks
   signing.py     Ed25519 signed entries: the algorithm, the DPAPI-protected key, verification
+  hooksetup.py   turns recording on or off for every Claude Code project
   advisor.py     the built-in auditor: plain findings, advice and a suggested conclusion (rules, no AI)
   reviewers.py   reviewer keys, reviewers.jsonl, signed sign-offs and separation of duties
   identity.py    the opaque account id recorded at session start
@@ -461,7 +474,7 @@ agent_ledger/
 app_web.py       desktop app (pywebview); falls back to app_gui.py
 app_ui/          the app's HTML, CSS, JS; design tokens in tokens.css
 app_gui.py       classic desktop app (Tkinter)
-ledger_hook.py   fast launcher registered in .claude/settings.json
+ledger_hook.py   fast launcher registered in ~/.claude/settings.json
 controls.toml    control definitions
 config.toml      defaults (personal overrides in config.local.toml)
 examples/        synthetic data generator and sample report

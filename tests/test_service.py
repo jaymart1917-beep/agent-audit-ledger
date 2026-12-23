@@ -222,8 +222,10 @@ def test_hooks_found(tmp_path):
     files = [("this project", proj), ("this project", tmp_path / "missing.json"), ("your user settings", user)]
     assert service.hooks_found(files) == ["this project"]
     assert service.hooks_found([]) == []
-    # the real project registers the hook (that's what the ledger dogfoods)
-    assert "this project" in service.hooks_found()
+    from agent_ledger import hooksetup
+    assert service.ALL_PROJECTS not in service.hooks_found()
+    hooksetup.install()
+    assert service.ALL_PROJECTS in service.hooks_found()
 
 
 def test_recording_health(ledger, cfg):
@@ -232,7 +234,10 @@ def test_recording_health(ledger, cfg):
     ledger.append("cc-1", "agent-ledger", "signoff", "reviewer:Pat", {"i": 3})   # not activity
     h = service.recording_health(cfg=cfg, settings_files=[])
     assert [r["agent"] for r in h["last"]] == ["claim-verifier", "claude-code"]
-    assert h["errors"] == [] and h["hooks"] == [] and h["days"] == 7
+    assert h["errors"] == [] and h["hooks"] == [] and h["days"] == 7 and h["projects"] == []
+    for sid, cwd in (("a", "C:\\work\\alpha"), ("b", "C:/work/beta"), ("c", "C:\\work\\alpha")):
+        ledger.append(sid, "claude-code", "SessionStart", "system", {"cwd": cwd})
+    assert service.recording_health(cfg=cfg, settings_files=[])["projects"] == ["alpha", "beta"]
 
 
 def test_change_stamp(ledger, cfg):

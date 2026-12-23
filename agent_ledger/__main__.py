@@ -104,6 +104,27 @@ def cmd_verify(args) -> int:
     return 0 if ok else 1
 
 
+def cmd_hooks(args) -> int:
+    """Record every Claude Code project of this account, stop, or say what's recorded now."""
+    from . import hooksetup
+    from .service import ALL_PROJECTS, hooks_found
+    if args.action != "status":
+        try:
+            r = (hooksetup.install if args.action == "install" else hooksetup.remove)()
+        except (OSError, ValueError) as e:
+            print(f"Couldn't change the settings: {e}")
+            return 1
+        print(f"{'Updated' if r['changed'] else 'Nothing to change in'} {r['path']}")
+    found = hooks_found()
+    print("Recording: " + ("every Claude Code project on this account" if ALL_PROJECTS in found
+                           else "only this project" if found else "off"))
+    if ALL_PROJECTS in found and "this project" in found:
+        print("This project's own settings register the hook too, so its events are recorded twice.")
+    if args.action != "status":
+        print("Sessions that are already open may need a restart to notice.")
+    return 0
+
+
 def cmd_reviewer(args) -> int:
     """Reviewers: add this Windows account, or list who can sign off."""
     from .config import load_config
@@ -415,6 +436,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--commit", action="store_true",
                    help="git commit the anchors file in its repo (never this repo; never pushes)")
     s.set_defaults(func=cmd_anchor)
+
+    s = sub.add_parser("hooks", help="record every Claude Code project on this account (install), or stop (remove)")
+    s.add_argument("action", choices=["install", "remove", "status"])
+    s.set_defaults(func=cmd_hooks)
 
     s = sub.add_parser("reviewer", help="add this Windows account as a reviewer, or list reviewers")
     s.add_argument("action", choices=["add", "list"])

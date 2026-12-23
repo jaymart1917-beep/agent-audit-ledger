@@ -74,7 +74,13 @@ def home_advice(state: dict, counts: dict, recording: dict | None = None, review
         todos.append(dict(id="review", level="blue",
                           title=f"Look over {plural(waiting, 'session')} your agents ran", why=why,
                           action=dict(kind="nav", page="sessions", filter="needs", label="Start reviewing")))
-    if recording and recording.get("level") == "warn":
+    if recording and recording.get("everywhere") is False:
+        todos.append(dict(id="record-all", level="amber", title="Record all your projects (one time)",
+                          why=f"{recording['title']}. Turn this on and every Claude Code project on this PC is "
+                              "written down: your requests, its commands and its file changes. It all stays on "
+                              "this PC. Only fingerprints go to GitHub.",
+                          action=dict(kind="fix", id="record-all", label="Record all projects")))
+    if recording and recording.get("errors"):
         todos.append(dict(id="recording", level="amber", title="Recording may have hit a problem",
                           why="The recorder wrote to its problems file recently. Some actions might be missing "
                               "from the diary.",

@@ -35,6 +35,12 @@ def no_real_signing_key(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_LEDGER_REVIEWER_KEY", str(tmp_path / "no-reviewer-key" / "reviewer-key.json"))
 
 
+@pytest.fixture(autouse=True)
+def no_real_claude_settings(tmp_path, monkeypatch):
+    """Never read or change the real ~/.claude/settings.json."""
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "no-claude-config"))
+
+
 @pytest.fixture
 def cfg(tmp_path) -> Config:
     return make_cfg(tmp_path)

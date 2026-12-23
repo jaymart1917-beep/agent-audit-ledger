@@ -11,8 +11,9 @@ import re
 from datetime import datetime, timezone
 
 from .advisor import card_advice, session_advice
+from .config import ROOT
 from .controls import EXCEPTION
-from .service import Status
+from .service import ALL_PROJECTS, Status, project_name
 
 AGENT_NAMES = {
     "claude-code": "Claude Code",
@@ -379,6 +380,7 @@ def session_card(audit, now: datetime | None = None) -> dict:
     first, last = (acts[0].ts, acts[-1].ts) if acts else (None, None)
     prompts = sum(1 for e in s.activity if e.event_type == "UserPromptSubmit")
     return dict(id=s.session_id, name=friendly_agent(s.agent, s.session_id), agent=s.agent,
+                project=project_name(s.cwd),
                 when=friendly_when(first, now), started=first or "", last=last or "",
                 duration=duration_text(first, last), actions=count_actions(s), prompts=prompts,
                 exceptions=audit.exception_count, badge=session_badge(audit),
@@ -494,29 +496,39 @@ def recording_card(h: dict, now: datetime | None = None) -> dict:
     else:
         rows.append(dict(label=f"Problems, last {days} days", value="None"))
     rows.append(dict(label="Hooks set up in", value=", ".join(hooks).capitalize() if hooks else "Not found"))
+    projects = h.get("projects") or []
+    if projects:
+        rows.append(dict(label="Projects recorded so far", value=", ".join(projects[:6])
+                         + (f" and {len(projects) - 6} more" if len(projects) > 6 else "")))
+    everywhere = ALL_PROJECTS in hooks
 
     if not hooks:
         level, title = "warn", ("Claude Code isn't being recorded" if not cc else "Recording may be off")
-        message = ("The ledger hooks aren't in this project's or your user Claude Code settings, so new "
-                   "Claude Code sessions aren't recorded. If you set them up in another project, you can "
-                   "ignore this.")
+        message = ("The recorder isn't in your Claude Code settings, so new Claude Code sessions aren't "
+                   "written down. If you set it up in another project, you can ignore this.")
     elif errors:
         level = "warn"
         title = f"Recording hit {plural(len(errors), 'problem')} in the last {days} days"
         message = (f"The latest was while {stage_words(errors[-1]['stage'])}, "
                    f"{friendly_when(errors[-1]['ts'], now)}. Recording carries on, but that event may be "
                    "missing from the log. The details are in errors.log.")
+    elif not everywhere:
+        level, title = "warn", "Only one project is being recorded"
+        message = (f"Only Claude Code sessions in the {project_name(str(ROOT))} folder are written down. "
+                   "Your other projects aren't.")
     elif cc is None:
         level, title = "info", "Nothing recorded from Claude Code yet"
-        message = "The hooks are set up. Entries appear here after a Claude Code session in that project."
+        message = "Recording is on for all your projects. Entries appear here after your next Claude Code session."
     elif quiet is not None and quiet >= QUIET_DAYS:
         level, title = "info", "Nothing recorded lately"
         message = (f"Nothing from Claude Code since {friendly_when(cc['ts'], now)}. If you've used Claude "
-                   "Code in a project with the hooks set up since then, recording may be off.")
+                   "Code since then, recording may be off.")
     else:
-        level, title = "ok", "Recording is on"
-        message = f"Claude Code activity is being written to the log. Last entry {friendly_when(cc['ts'], now)}."
-    return dict(level=level, title=title, message=message, rows=rows, errors=len(errors),
+        level, title = "ok", "Recording is on for all your projects"
+        message = (f"Last entry {friendly_when(cc['ts'], now)}."
+                   + (f" Recorded so far: {', '.join(projects[:4])}"
+                      + (f" and {len(projects) - 4} more" if len(projects) > 4 else "") + "." if projects else ""))
+    return dict(level=level, title=title, message=message, rows=rows, errors=len(errors), everywhere=everywhere,
                 action=dict(id="errors", label="Open errors.log") if errors else None)
 
 
